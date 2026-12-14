@@ -108,7 +108,6 @@ class WebappInternal(Base):
         self.grid_input = []
         self.down_loop_grid = False
         self.num_exec = NumExec()
-        self.restart_counter = 0
         self.used_ids = {}
         self.tss = False
         self.blocker = None
@@ -117,6 +116,8 @@ class WebappInternal(Base):
         self.backup_parameters = []
         self.tree_base_element = ()
         self.tmenu_screen = None
+        self.parameter_added = False
+        self.parameters_set = False
         self.grid_memo_field = False
         self.range_multiplier = None
         self.test_suite = []
@@ -453,7 +454,7 @@ class WebappInternal(Base):
         while time.time() < endtime and not program_screen:
             start_program_term = '#selectStartProg'
             program_screen = self.web_scrap(term=start_program_term, scrap_type=enum.ScrapType.CSS_SELECTOR,
-                                    main_container=self.containers_selectors["AllContainers"],
+                                    main_container='body',
                                     check_help=False, check_error=False)
 
             if not program_screen and self.close_webagent_dialog():
@@ -799,7 +800,8 @@ class WebappInternal(Base):
             admin credentials) instead of the default user/password. - **Default:** False
         :type admin_user: bool
 
-        :raises ValueError: If the user input element is not found/filled within the
+        :raises ValueError: If the login screen is not found after the waits and reloads,
+            if the user input element is not found/filled within the
             timeout, or if a non-empty password is configured but its input element
             is not found/filled within the timeout.
 
@@ -831,15 +833,24 @@ class WebappInternal(Base):
 
         if self.config.poui_login:
             self.twebview_context = True
-            if not self.wait_element_timeout(term=".po-page-login-info-field .po-input",
-                                             scrap_type=enum.ScrapType.CSS_SELECTOR, timeout=self.config.time_out * 3,
-                                             main_container='body', twebview=True):
-                self.reload_user_screen()
 
-        elif not self.wait_element_timeout(term=get_user,
-                                           scrap_type=enum.ScrapType.CSS_SELECTOR, timeout=self.config.time_out * 3,
-                                           main_container='body'):
+        # Wait for the login screen with decreasing timeouts, reloading after each miss.
+        # A last short check after the final reload decides whether the screen is really missing.
+        login_screen_found = False
+        for login_timeout in (self.config.time_out, self.config.time_out / 2, self.config.time_out / 4):
+            if self.wait_user_screen(login_timeout):
+                login_screen_found = True
+                break
             self.reload_user_screen()
+
+        if not login_screen_found:
+            login_screen_found = self.wait_user_screen(1)
+
+        if not login_screen_found:
+            self.restart_counter += 1
+            message = "Couldn't find the login screen."
+            self.log_error(message)
+            raise ValueError(message)
 
         self.set_multilanguage()
 
@@ -996,6 +1007,9 @@ class WebappInternal(Base):
         [Internal]
 
         Refresh the page - retry load user_screen
+
+        This method only reloads the page. Waiting for the login screen after
+        the reload is the caller's responsibility.
         """
 
         logger().debug('Reloading user screen')
@@ -1009,10 +1023,6 @@ class WebappInternal(Base):
 
         if not self.config.skip_environment and not self.config.coverage:
             self.program_screen(self.config.initial_program, environment=server_environment, poui=self.config.poui_login)
-
-        self.wait_element_timeout(term="[name='cGetUser'], .po-page-login-info-field .po-input",
-         scrap_type=enum.ScrapType.CSS_SELECTOR, timeout = self.config.time_out , main_container='body',
-         twebview = True if self.config.poui_login else False)
 
 
     def close_ballon_last_login(self):
@@ -1345,18 +1355,24 @@ class WebappInternal(Base):
         [Internal]
 
         Fills the branch field on the environment screen with the value configured in config.json.
-        Retries until the value matches or the timeout is reached.
+        Retries until the value matches or the timeout is reached. When the branch field is not
+        found, it keeps looking until the timeout (config.time_out / 2) and then returns without
+        filling it, without raising an exception and without calling log_error.
 
         :param shadow_root: Indicates whether to use shadow root selectors. - **Default:** None
         :type shadow_root: bool
         :param container: CSS selector of the container element. - **Default:** None
         :type container: str
+        :return: None. The method returns after the branch is filled or the timeout is reached.
+        :rtype: None
         """
 
         click_type = 1
         branch_value = ''
         endtime = time.time() + self.config.time_out / 2
         while (time.time() < endtime and (branch_value.strip() != self.config.branch.strip())):
+            # Reset on every pass so an element found in a previous pass is never reused.
+            branch_element = None
 
             if self.config.poui_login:
                 branch_elements = self.web_scrap(term=self.language.branch, main_container='body',
@@ -1364,8 +1380,8 @@ class WebappInternal(Base):
 
                 if branch_elements:
                     branch_element = next(iter(branch_elements))
-                    branch_element = branch_element.find_parent('pro-branch-lookup')
-                    branch_element = next(iter(branch_element.select('input')), None)
+                    branch_parent = branch_element.find_parent('pro-branch-lookup')
+                    branch_element = next(iter(branch_parent.select('input')), None) if branch_parent is not None else None
             else:
                 if self.webapp_shadowroot(shadow_root=shadow_root):
                     branch_elements = self.web_scrap(term="[name='cFil'], [name='__cFil']",
@@ -1404,6 +1420,8 @@ class WebappInternal(Base):
                 click_type += 1
                 if click_type > 3:
                     click_type = 1
+            else:
+                time.sleep(1)
 
     def filling_environment(self, shadow_root=None, container=None):
         """
@@ -1412,9 +1430,9 @@ class WebappInternal(Base):
         Fills the module/environment field on the environment screen with the value configured in config.json.
         Retries until the value matches or the timeout is reached. Skips filling if the field is disabled.
 
-        When ``initial_program`` is ``sigaadv`` and the environment field is not present on the screen
-        (e.g. Protheus release >= 2610 with the new home screen), the loop exits immediately to avoid
-        running until timeout.
+        When ``initial_program`` is ``sigaadv`` or ``sigmdi`` and the environment field is not present
+        on the screen (e.g. Protheus release >= 2610 with the new home screen), the loop exits immediately
+        to avoid running until timeout.
 
         :param shadow_root: Indicates whether to use shadow root selectors. - **Default:** None
         :type shadow_root: bool
@@ -1437,8 +1455,8 @@ class WebappInternal(Base):
                     environment_element = next(iter(environment_elements))
                     environment_element = environment_element.find_parent('pro-system-module-lookup')
                     environment_element = next(iter(environment_element.select('input')), None)
-                elif not environment_elements and (self.config.initial_program or '').lower().strip() == 'sigaadv':
-                    logger().debug('Skipping environment fill: initial_program is sigaadv and no environment field found (release >= 2610).')
+                elif not environment_elements and (self.config.initial_program or '').lower().strip() in ['sigaadv', 'sigamdi']:
+                    logger().debug('Skipping environment fill: initial_program is sigaadv or sigamdi and no environment field found (release >= 2610).')
                     enable = False
             else:
                 if self.webapp_shadowroot(shadow_root=shadow_root):
@@ -1892,11 +1910,14 @@ class WebappInternal(Base):
             optional_term=title_term, main_container="body", check_error = False, check_help = False)
 
 
-    def close_news_screen(self):
+    def close_news_screen(self, check_error=True):
         """
         [Internal]
 
         Closes the news do programa screen.
+
+        :param check_error: If False, a failure to click the close button does not fail the test. - **Default:** True
+        :type check_error: bool
 
         Usage:
 
@@ -1911,7 +1932,8 @@ class WebappInternal(Base):
         soup = self.get_current_DOM()
         modals = self.zindex_sort(soup.select(".tmodaldialog, wa-dialog"), True)
         if modals and self.check_news_screen():
-            self.SetButton(self.language.close)
+            logger().info('News screen found, clicking on close button...')
+            self.SetButton(self.language.close, check_error=check_error)
 
     def close_news_screen_after_routine(self):
         """
@@ -2215,7 +2237,33 @@ class WebappInternal(Base):
                     self.wait_until_to( expected_condition = "element_to_be_clickable", element = tget_input, locator = By.XPATH )
 
                 self.wait_until_to( expected_condition = "element_to_be_clickable", element = tget_img, locator = By.XPATH )
-                self.send_action(self.click, s_tget_img)
+
+                # Captura o estado do menu antes de acionar a lupa. A partir
+                # dele validamos se o clique realmente abriu a rotina, em vez
+                # de assumir sucesso apenas porque o clique foi disparado.
+                state_before = self.capture_screen_state()
+
+                # Regra específica do set_program: a rotina só é considerada
+                # aberta quando houve uma transição de tela E o campo/lupa de
+                # busca de programa deixou de estar visível. Enquanto a lupa
+                # permanecer visível, o menu ainda está na tela e a rotina não
+                # foi carregada.
+                program_opened = False
+                endtime = time.time() + self.config.time_out
+                while time.time() < endtime and not program_opened:
+                    self.send_action(self.click, s_tget_img)
+
+                    transition_reason = self.has_screen_transition(
+                        state_before=state_before,
+                        clicked_element=s_tget_img(),
+                    )
+
+                    program_opened = self.is_strong_transition(transition_reason)
+
+                    if program_opened:
+                        logger().debug(f"Program '{program_name}' opened")
+                        break
+
                 self.wait_element_is_not_displayed(tget_img)
                 self.close_news_screen()
 
@@ -2241,6 +2289,8 @@ class WebappInternal(Base):
         """
         success = False
         container_term = 'wa-dialog'
+
+        self.wait_blocker()
 
         endtime = time.time() + self.config.time_out /2
         while time.time() < endtime and not success:
@@ -3118,49 +3168,78 @@ class WebappInternal(Base):
         """
         [Internal]
 
-        Wait blocker disappear
+        Waits until the container on screen is unblocked.
 
+        Waits up to ``self.config.time_out`` seconds. The blocked container filtering
+        (``filter_blocked_containers``) is always disabled while looking for the blocker
+        container, so a container flagged as ``blocked`` can actually be returned. The
+        previous value is always restored before leaving the method.
+
+        :return: True when there is no container on screen or when the container is
+         unblocked. False when the container is still blocked after the timeout or when
+         an exception interrupts the wait.
+        :rtype: bool
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> self.wait_blocker()
         """
 
+        logger().debug("Waiting for container to be unblocked...")
+
         twebview = True if self.config.poui_login else False
+        success = False
 
-        logger().debug("Waiting blocker to continue...")
-        soup = None
-        result = True
-        endtime = time.time() + self.config.time_out / 2
+        # Real-time and timeout control
+        endtime = time.time() + self.config.time_out
+        start_time = time.time()
 
-        while (time.time() < endtime and result):
-            blocker_container = None
-            blocker = None
-            soup = lambda: self.get_current_DOM(twebview=twebview)
-            blocker_container = lambda: self.blocker_containers(soup())
+        # Variables to disable and enable the blocked containers filter
+        filter_blocked_containers = self.filter_blocked_containers
+        self.filter_blocked_containers = False
 
-            try:
-                if blocker_container():
-                    if self.webapp_shadowroot():
-                        blocker_container_soup = blocker_container()
-                        blocker_container = self.soup_to_selenium(blocker_container())
-                        blocker = blocker_container.get_property('blocked') if blocker_container and hasattr(
-                            blocker_container, 'get_property') else None
-                    else:
-                        blocker = soup().select('.ajax-blocker') if len(soup().select('.ajax-blocker')) > 0 else \
-                            'blocked' in blocker_container.attrs['class'] if blocker_container and hasattr(
-                                blocker_container, 'attrs') else None
-            except:
-                pass
+        # Lambdas functions
+        container_is_blocked = lambda container: container.get_property('blocked') if container and hasattr(container, 'get_property') else None
+        blocker_container = lambda: self.blocker_containers(self.get_current_DOM(twebview=twebview))
 
-            logger().debug(f'Blocker status: {blocker}')
+        try:
+            while (time.time() < endtime and not success):
 
-            if blocker:
-                result = True
-            else:
+                blocker_container_soup = blocker_container()
+
+                if not blocker_container_soup:
+                    self.blocker = None
+                    logger().debug('No container found!')
+                    return True
+
+                blocker_container_sel = self.soup_to_selenium(blocker_container_soup)
+
+                if container_is_blocked(blocker_container_sel):
+                    time.sleep(1)
+                    continue
+
                 self.blocker = None
-                return False
+                success = True
 
-        if time.time() > endtime:
-            self.check_blocked_container(blocker_container_soup)
+            elapsed_time = time.time() - start_time
 
-        return result
+            if not success:
+                log_message = f"Container still blocked after {elapsed_time:.2f}s."
+                self.check_blocked_container(blocker_container_soup)
+            else:
+                log_message = f"Container unblocked after {elapsed_time:.2f}s."
+
+            logger().debug(log_message)
+
+            return success
+
+        except Exception as e:
+            logger().debug(f"Error while waiting for the container to unlock: {e}")
+            return False
+
+        finally:
+            self.filter_blocked_containers = filter_blocked_containers
 
     def blocker_containers(self, soup):
         """
@@ -3189,39 +3268,39 @@ class WebappInternal(Base):
 
     def check_blocked_container(self, blocker_container_soup):
         """
+        [Internal]
 
-        :return:
+        Identifies the container that was still blocked when ``wait_blocker`` gave up.
+
+        Logs the container identification and stores it in ``self.blocker``, so
+        ``log_error`` can append it to the failure message. Attributes that don't exist
+        are logged as empty.
+
+        :param blocker_container_soup: The last blocker container captured by wait_blocker.
+        :type blocker_container_soup: BeautifulSoup object
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> self.check_blocked_container(blocker_container_soup)
         """
 
         try:
+            attrs = getattr(blocker_container_soup, 'attrs', {}) or {}
 
-            if hasattr(blocker_container_soup, 'attrs'):
-                blocker_container_soup_info = str(blocker_container_soup.attrs)
+            container_id = attrs.get('id', '')
+            container_title = attrs.get('title', '')
+            container_tag_name = getattr(blocker_container_soup, 'name', '') or ''
 
-                if hasattr(blocker_container_soup, 'id'):
-                    blocker_container_soup_info += f" ID: {str(blocker_container_soup.attrs['id'])}"
+            blocker_container_info = (f"id = '{container_id}' / title = '{container_title}' "
+                                      f"/ tag name = '{container_tag_name}'")
 
-                if hasattr(blocker_container_soup, 'title'):
-                    blocker_container_soup_info += f" TITLE: {str(blocker_container_soup.attrs['title'])}"
+            logger().debug(f"Container blocked infos: {blocker_container_info}")
 
-            else:
-                blocker_container_soup_info = blocker_container_soup[:1000]
+            self.blocker = blocker_container_info
 
-            logger().debug(f'wait_blocker timeout | blocker container: {str(blocker_container_soup_info)}')
-
-            soup = lambda: self.get_current_DOM()
-
-            containers = soup().find_all(['.tmodaldialog','.ui-dialog', 'wa-dialog'])
-
-            for container in containers:
-                blocked = hasattr(container, 'attrs') and 'blocked' in container.attrs
-
-                logger().debug(
-                    f"Container ID: {container.attrs['id']} Container title:  {container.attrs['title']} Blocked: {blocked}")
-                if blocked:
-                    self.blocker = blocked
-        except:
-            pass
+        except Exception as e:
+            logger().debug(f"Couldn't get the blocked container infos: {e}")
 
     def get_panel_name_index(self, panel_name):
         """
@@ -4019,9 +4098,9 @@ class WebappInternal(Base):
         :param name_attr: Boolean if search by Name attribute must be forced. - **Default:** False
         :type name_attr: bool
         :param input_field: False if the desired field is not an input type
-        :type bool
+        :type input_field: bool
         :param direction: Desired direction to search for the element, currently accepts right and down
-        :type str
+        :type direction: str
         :param grid_memo_field: Boolean if this is a memo grid field. - **Default:** False
         :type grid_memo_field: bool
 
@@ -4212,7 +4291,6 @@ class WebappInternal(Base):
             if not self.config.skip_environment and not self.config.coverage:
                 self.program_screen(self.config.initial_program, environment=server_environment)
 
-            self.wait_user_screen()
             if 'POUILogin' in self.config.json_data and self.config.json_data['POUILogin'] == True:
                 self.config.poui_login = True
 
@@ -4247,19 +4325,42 @@ class WebappInternal(Base):
                     emit('route.set_program', self.config.routine)
                     self.config._program_set_by_restart = True
 
-    def wait_user_screen(self):
+    def wait_user_screen(self, timeout=None):
+        """
+        [Internal]
+
+        Waits for the login screen (user input field) to be displayed.
+
+        The screen type (POUI or default) is decided by the config attribute
+        ``poui_login``, the same criterion used by the login filling.
+
+        :param timeout: Maximum time in seconds to wait for the login screen. **Default:** ``None`` (uses ``self.config.time_out``).
+        :type timeout: float
+
+        :return: True if the login screen was found before the timeout, False otherwise.
+        :rtype: bool
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> found = self.wait_user_screen(timeout=45.0)
+        """
 
         term = "[name=cGetUser], [name=cUser]" if self.webapp_shadowroot() else "[name='cGetUser'] > input, [name=cUser]"
         element = None
-        endtime = time.time() + self.config.time_out
+        if timeout is None:
+            timeout = self.config.time_out
+        endtime = time.time() + timeout
         while time.time() < endtime and not element:
 
-            if 'POUILogin' in self.config.json_data and self.config.json_data['POUILogin'] == True:
+            if self.config.poui_login:
                 soup = self.get_current_DOM(twebview=True)
                 element = next(iter(soup.select(".po-page-login-info-field .po-input")), None)
             else:
                 soup = self.get_current_DOM()
                 element = next(iter(soup.select(term)), None)
+
+        return element is not None
 
     def driver_refresh(self):
         """
@@ -5270,6 +5371,15 @@ class WebappInternal(Base):
         if button_candidates:
             filtered_buttons = list(filter(lambda x: hasattr(x, 'caption') and button.lower() in re.sub(regex, '', x['caption'].lower()) and self.element_is_displayed(x), button_candidates))
 
+            # Prefers buttons whose caption is equal to the requested one (e.g. "Liquidar" instead of "Reliquidar").
+            # Falls back to the "contains" result when there are not enough exact matches for the position.
+            exact_match = list(filter(lambda x: re.sub(regex, '', x['caption']).strip().lower() == button.strip().lower(), filtered_buttons))
+            if len(exact_match) > position:
+                filtered_buttons = exact_match
+                logger().debug(f"'{button}': exact match")
+            elif filtered_buttons:
+                logger().debug(f"'{button}': partial match")
+
             if not filtered_buttons:
                 filtered_buttons = self.return_soup_by_selenium(elements=button_candidates, term=button, selectors='label, span')
         else:
@@ -5284,6 +5394,15 @@ class WebappInternal(Base):
         # Fallback: botao em foco entre os candidatos
         if not (filtered_buttons and len(filtered_buttons) - 1 >= position):
             focus_buttons = list(filter(lambda x: (hasattr(x, 'caption') and button.lower() in re.sub(regex, '', x['caption'].lower())) and 'focus' in x.get('class'), button_candidates))
+
+            # Same preference for the exact caption among the focused buttons.
+            exact_match = list(filter(lambda x: re.sub(regex, '', x['caption']).strip().lower() == button.strip().lower(), focus_buttons))
+            if len(exact_match) > position:
+                focus_buttons = exact_match
+                logger().debug(f"'{button}': exact match (focus)")
+            elif focus_buttons:
+                logger().debug(f"'{button}': partial match (focus)")
+
             if focus_buttons:
                 filtered_buttons = focus_buttons
 
@@ -5884,6 +6003,224 @@ class WebappInternal(Base):
             soup_element = None
         return soup_element, restore_zoom
 
+
+    def capture_screen_state(self):
+        """
+        [Internal]
+
+        Captura o estado atual da tela para permitir a validação de uma
+        transição após uma ação (por exemplo, um clique).
+
+        Este método é genérico e não contém regras específicas de Program,
+        SetButton ou qualquer outra ação. Ele apenas coleta os mesmos sinais
+        utilizados pela verificação de clique do SetButton, para que possam
+        ser comparados antes e depois da ação.
+
+        :return: Snapshot do estado atual da interface.
+        :rtype: dict
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> state_before = self.capture_screen_state()
+        """
+
+        state = {
+            "container_id": None,
+            "container_tag": None,
+            "container_texts": [],
+            "dataframe": None,
+            "grids": None,
+            "rows": [],
+            "rows_box_state": [],
+            "dialog_layers": 0,
+            "popup_layers": 0,
+            "dom_hash": None,
+            "active_element": None,
+        }
+
+        current_container = self.get_current_container()
+
+        # Mesma regra do SetButton: o container precisa possuir 'id'. Caso não
+        # possua, refaz a busca sem filtrar containers bloqueados e utiliza
+        # efetivamente o retorno dessa nova busca.
+        if not current_container:
+            current_container = self.get_current_container_without_filter()
+
+        if (hasattr(current_container, "attrs") and "id" in current_container.attrs):
+            state["container_id"] = current_container.attrs["id"]
+            state["container_tag"] = current_container.name
+
+        state["container_texts"] = self.get_current_container_texts()
+        state["dom_hash"] = hash(str(self.get_current_DOM()))
+
+        dataframe, grids = self.grid_dataframe(
+            grid_number=0,
+            wait=False,
+            check_error=False,
+            current_container=True,
+            throw_error=False,
+        )
+
+        state["dataframe"] = dataframe
+        state["grids"] = grids
+
+        if grids:
+            rows = self.execute_js_selector("tr", self.soup_to_selenium(grids))
+            state["rows"] = rows or []
+            if rows:
+                state["rows_box_state"] = list(
+                    map(lambda row: self.get_row_divs_style(row), rows)
+                )
+
+        state["dialog_layers"] = self.check_layers(
+            ".tmodaldialog, wa-dialog, wa-message-box, .ui-dialog"
+        )
+        state["popup_layers"] = self.check_layers(
+            ".tmenupopupitem, wa-menu-popup"
+        )
+        state["active_element"] = self.switch_to_active_element()
+
+        return state
+
+    def has_screen_transition(self, state_before, clicked_element):
+        """
+        [Internal]
+
+        Verifica se uma ação produziu uma transição de tela, comparando o
+        estado capturado antes da ação (``state_before``) com o estado atual
+        (capturado internamente por :meth:`capture_screen_state`).
+
+        A sequência das verificações reproduz a ordem já validada pela
+        verificação de clique do SetButton:
+
+        1. Container mudou;
+        2. Textos do container mudaram;
+        3. Grids mudaram (estrutura, conteúdo ou estado das linhas);
+        4. Dialogs/modais mudaram;
+        5. Popups mudaram;
+        6. DOM mudou;
+        7. Elemento clicado perdeu o foco.
+
+        :param state_before: Snapshot retornado por :meth:`capture_screen_state`
+                             antes da ação.
+        :type state_before: dict
+        :param clicked_element: Elemento Selenium que recebeu a ação.
+        :type clicked_element: selenium.webdriver.remote.webelement.WebElement
+
+        :return: Motivo da transição detectada; string vazia quando não houve
+                 transição; ou None quando não foi possível avaliar (exceção).
+        :rtype: str or None
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> reason = self.has_screen_transition(state_before, element())
+        """
+
+        state_after = self.capture_screen_state()
+
+        try:
+            # Check 1: container mudou?
+            if (
+                state_before["container_id"]
+                and state_after["container_id"]
+                and state_before["container_id"] != state_after["container_id"]
+            ):
+                logger().debug("  [OK] Click verified: container changed")
+                return "container changed"
+
+            # Check 2: textos do container mudaram?
+            if state_before["container_texts"] != state_after["container_texts"]:
+                logger().debug("  [OK] Click verified: container text changed")
+                return "container text changed"
+
+            # Check 3: grids mudaram?
+            if state_before["grids"] or state_after["grids"]:
+                grid_structure_changed = (
+                    str(state_before["grids"]) != str(state_after["grids"])
+                )
+                dataframe_changed = not state_before["dataframe"].equals(
+                    state_after["dataframe"]
+                )
+                rows_box_state_after = list(
+                    map(
+                        lambda row: self.get_row_divs_style(row),
+                        state_before["rows"],
+                    )
+                )
+                rows_state_changed = (
+                    state_before["rows_box_state"] != rows_box_state_after
+                )
+
+                if grid_structure_changed or dataframe_changed or rows_state_changed:
+                    logger().debug("  [OK] Click verified: Grids changed")
+                    return "grids changed"
+
+            # Check 4: dialogs/modais mudaram?
+            if state_before["dialog_layers"] != state_after["dialog_layers"]:
+                logger().debug(
+                    "  [OK] Click verified: dialog layers changed "
+                    f"(from {state_before['dialog_layers']} to {state_after['dialog_layers']})"
+                )
+                return "dialog layers changed"
+
+            # Check 5: popups mudaram?
+            if state_before["popup_layers"] != state_after["popup_layers"]:
+                logger().debug(
+                    "  [OK] Click verified: popup layers changed "
+                    f"(from {state_before['popup_layers']} to {state_after['popup_layers']})"
+                )
+                return "popup layers changed"
+
+            # Check 6: DOM mudou?
+            if state_before["dom_hash"] != state_after["dom_hash"]:
+                logger().debug("  [OK] Click verified: DOM modified")
+                return "DOM modified"
+
+            # Check 7: elemento clicado perdeu o foco?
+            if (
+                clicked_element is not None
+                and state_after["active_element"]
+                and state_after["active_element"] != clicked_element
+            ):
+                logger().debug("  [OK] Click verified: element lost focus")
+                return "element lost focus"
+
+        except Exception:
+            # Não foi possível avaliar a transição (ex.: elemento stale).
+            # Retorna None para sinalizar estado indeterminado, distinto de ""
+            # (sem transição) e de um motivo (transição confirmada).
+            logger().debug("  [WARN] Could not evaluate screen transition")
+            return None
+
+        return ""
+
+    def is_strong_transition(self, transition_reason):
+        """
+        [Internal]
+
+        Indica se o motivo retornado por :meth:`has_screen_transition`
+        representa uma transição forte (mudança estrutural de tela) e não um
+        sinal fraco (apenas DOM alterado ou perda de foco), ausência de
+        transição (``""``) ou estado indeterminado (``None``).
+
+        :param transition_reason: Valor retornado por :meth:`has_screen_transition`.
+        :type transition_reason: str or None
+
+        :return: True apenas quando o motivo for uma transição forte.
+        :rtype: bool
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> reason = self.has_screen_transition(state_before, element())
+        >>> if self.is_strong_transition(reason):
+        ...     ...
+        """
+
+        weak_reasons = ("DOM modified", "element lost focus")
+        return bool(transition_reason) and transition_reason not in weak_reasons
 
     def get_current_container_texts(self):
         """This method returns a list of all texts from current container descendents
@@ -7256,7 +7593,8 @@ class WebappInternal(Base):
                                        check_error=check_error)
             else:
                 container = self.get_current_container()
-                grids = container.select(grid_element or term)
+                if container:
+                    grids = container.select(grid_element or term)
 
             if grids:
                 grids = self.filter_active_tabs(grids)
@@ -9385,7 +9723,7 @@ class WebappInternal(Base):
 
             logger().debug("Element found! Waiting for element to be displayed.")
 
-            element = next(iter(self.web_scrap(term=term, scrap_type=scrap_type, optional_term=optional_term, main_container=main_container, check_error=check_error, twebview=twebview, second_term=second_term)), None)
+            element = next(iter(self.web_scrap(term=term, scrap_type=scrap_type, optional_term=optional_term, main_container=main_container, check_error=check_error, twebview=twebview, second_term=second_term) or []), None)
 
             if element is not None:
 
@@ -9846,7 +10184,7 @@ class WebappInternal(Base):
         except AttributeError:
             return self.search_element_position(label_text)
 
-    def log_error(self, message, new_log_line=True, skip_restart=False, restart_counter_param=None):
+    def log_error(self, message, new_log_line=True, skip_restart=False):
         """
         [Internal]
 
@@ -9871,8 +10209,6 @@ class WebappInternal(Base):
 
         if self.config.smart_test:
             self.log.log_exec_file()
-
-        self.restart_counter = restart_counter_param if restart_counter_param else self.restart_counter
 
         self.clear_grid()
         logger().warning(f"Warning log_error {message}")
@@ -9906,6 +10242,7 @@ class WebappInternal(Base):
             self.log.new_line(False, log_message)
         if proceed_action() and self.log.has_csv_condition():
             self.log.generate_log()
+        self.errors = []
         if not self.config.skip_restart and len(self.log.list_of_testcases()) >= 1 and self.config.initial_program != '':
             self.restart()
         elif self.config.coverage and self.config.initial_program != '':
@@ -10047,6 +10384,8 @@ class WebappInternal(Base):
 
         logger().info(f"AddParameter: {parameter}")
 
+        self.parameter_added = True
+
         if 'POUILogin' in self.config.json_data and self.config.json_data['POUILogin'] == True:
             twebview = True
         else:
@@ -10104,10 +10443,19 @@ class WebappInternal(Base):
         >>> oHelper.SetParameters()
         """
 
-        if(self.config.smart_test or self.config.parameter_url):
-            self.parameter_url(restore_backup=False)
-        else:
-            self.parameter_screen(restore_backup=False)
+        if not self.parameter_added:
+            logger().warning("SetParameters called without any AddParameter. "
+                             "Parameters must be added with AddParameter before SetParameters.")
+            return
+
+        try:
+            if(self.config.smart_test or self.config.parameter_url):
+                self.parameter_url(restore_backup=False)
+            else:
+                self.parameter_screen(restore_backup=False)
+            self.parameters_set = True
+        finally:
+            self.parameter_added = False
 
     def RestoreParameters(self):
         """
@@ -10120,11 +10468,19 @@ class WebappInternal(Base):
         >>> # Calling the method:
         >>> oHelper.SetParameters()
         """
-        if(self.config.smart_test or self.config.parameter_url):
-            self.tmenu_screen = self.check_tmenu_screen()
-            self.parameter_url(restore_backup=True)
-        else:
-            self.parameter_screen(restore_backup=True)
+        if not self.parameters_set:
+            logger().warning("RestoreParameters called without a previous AddParameter + SetParameters. "
+                             "Nothing to restore.")
+            return
+
+        try:
+            if(self.config.smart_test or self.config.parameter_url):
+                self.tmenu_screen = self.check_tmenu_screen()
+                self.parameter_url(restore_backup=True)
+            else:
+                self.parameter_screen(restore_backup=True)
+        finally:
+            self.parameters_set = False
 
     def parameter_url(self, restore_backup=False):
         """
@@ -10304,6 +10660,7 @@ class WebappInternal(Base):
         """
 
         try:
+            self.wait_blocker()
             twebview = True if self.config.new_home else False
             return self.element_is_displayed(
                 next(iter(self.web_scrap(term=".tmenu, .dict-tmenu, [class*='card-wrapper']", scrap_type=enum.ScrapType.CSS_SELECTOR, main_container="body", twebview=twebview)),
@@ -11090,19 +11447,29 @@ class WebappInternal(Base):
 
         tree_node = ""
 
+        self.wait_blocker()
+
         self.wait_element(term=label, scrap_type=enum.ScrapType.MIXED, optional_term=".dict-ttree")
 
         endtime = time.time() + self.config.time_out
 
         while (time.time() < endtime and not tree_node):
 
-            container = self.get_current_container()
+            try:
+                container = self.get_current_container()
 
-            tree = container.select("wa-tree")
-            if len(tree) >= tree_number:
-                tree = tree[tree_number]
-                tree_node = self.execute_js_selector('wa-tree-node',
-                                            self.soup_to_selenium(tree), get_all=True)
+                if not container:
+                    continue
+
+                tree = container.select("wa-tree")
+                if len(tree) > tree_number:
+                    tree_selenium = self.soup_to_selenium(tree[tree_number])
+                    if not tree_selenium:
+                        continue
+                    tree_node = self.execute_js_selector('wa-tree-node',
+                                                tree_selenium, get_all=True)
+            except Exception as e:
+                logger().debug(f"find_tree_bs retry suppressed: {type(e).__name__}: {e}")
 
         if not tree_node:
             self.log_error("Couldn't find tree element.")
@@ -12481,7 +12848,7 @@ class WebappInternal(Base):
         [Internal]
         Captures the innerHTML content of shadow roots from specific elements (wa-tab-page).
         Returns a list of innerHTML strings for comparison.
-        Cleans special characters like \n, \t, \r and multiple spaces in Python.
+        Cleans special characters (line breaks, tabs, carriage returns) and multiple spaces in Python.
         """
         try:
             shadow_contents = []
@@ -12608,12 +12975,13 @@ class WebappInternal(Base):
 
         :param base_file: Base file that reflects the expected. If doesn't exist make a copy of auto and then rename to base
         :param current_file: Current file recently impressed, this file is use to generate file_auto automatically.
+        :return: None
+
         >>> # File example:
         >>> # acda080rbase.##r
         >>> # acda080rauto.##r
         >>> # Calling the method:
         >>> self.oHelper.ReportComparison(base_file="acda080rbase.##r", current_file="acda080rauto.##r")
-        :return:
         """
 
         message = ""
@@ -12682,13 +13050,13 @@ class WebappInternal(Base):
 
         if not file_extension == '.xml':
 
-            emissao = re.search(r'('+self.language.issued+': )(?:(\d{2}-\d{2}-\d{4}))', line)
+            emissao = re.search(r'('+self.language.issued+r': )(?:(\d{2}-\d{2}-\d{4}))', line)
 
-            dtref = re.search(r'('+self.language.ref_dt+': )(?:(\d{2}-\d{2}-\d{4}))', line)
+            dtref = re.search(r'('+self.language.ref_dt+r': )(?:(\d{2}-\d{2}-\d{4}))', line)
 
-            hora = re.search(r'('+self.language.time+'\.\.\.: )(?:(\d{2}:\d{2}:\d{2}))', line)
+            hora = re.search(r'('+self.language.time+r'\.\.\.: )(?:(\d{2}:\d{2}:\d{2}))', line)
 
-            hora_termino = re.search(r'('+self.language.end_time+': )(?:(\d{2}:\d{2}:\d{2}))', line)
+            hora_termino = re.search(r'('+self.language.end_time+r': )(?:(\d{2}:\d{2}:\d{2}))', line)
 
             slash = re.search(r'(/)', line)
 

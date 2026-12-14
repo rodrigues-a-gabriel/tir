@@ -1,5 +1,5 @@
 import os
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Union
 
 from tir.technologies.webapp_internal import WebappInternal
 from tir.technologies.apw_internal import ApwInternal
@@ -1331,6 +1331,7 @@ class Webapp():
         """
 
         :return: connection object
+
         Usage:
 
         >>> # Call the method:
@@ -1342,7 +1343,8 @@ class Webapp():
         """
 
         :param connection: connection object
-        :type param: object
+        :type connection: object
+
         Usage:
 
         >>> # Call the method:
@@ -1891,7 +1893,7 @@ class Poui():
         """
         self.__poui.AssertTrue(expected, script_message)
 
-    def ClickWidget(self, title='', action='', position=1):
+    def ClickWidget(self, title='', action='', position=1, radio_input=False):
         """
         Clicks on the Widget or Widget action of POUI component.
         https://po-ui.io/documentation/po-widget
@@ -1899,14 +1901,20 @@ class Poui():
         :param tittle: Widget text title that you want to click.
         :param action: The name of action to be clicked
         :param position: Position which element is located. - **Default:** 1
+        :param radio_input: If True, after finding the Widget (or its action) element, searches for the radio input
+         (po-radio or input[type='radio']) inside it and clicks on it instead of the element itself.
+         If there is more than one radio, the first one is used. - **Default:** False
+        :type radio_input: bool
 
         Usage:
 
         >>> # Call the method:
         >>> oHelper.ClickWidget(title='LEad Time SC x PC', action='Detalhes', position=1)
+        >>> # Clicking on the radio input inside the Widget:
+        >>> oHelper.ClickWidget(title='LEad Time SC x PC', radio_input=True)
         :return:
         """
-        self.__poui.ClickWidget(title, action, position)
+        self.__poui.ClickWidget(title, action, position, radio_input)
 
     def TearDown(self):
         """
@@ -1926,11 +1934,14 @@ class Poui():
 
         :param content: Content to be Search.
         :type content: str
+        :param placeholder: Placeholder of the search input, used to select it when there is more than one.
+        :type placeholder: str
+        :return: None
+
         Usage:
 
         >>> # Call the method:
         >>> oHelper.POSearch(content='Content to be Search')
-        :return: None
         """
         self.__poui.POSearch(content, placeholder)
 
@@ -1968,7 +1979,7 @@ class Poui():
             :param itens: [DEPRECATED] Click all items matching criteria - **Default:** False
             :type itens: bool
             :param click_cell: Column name where the click action should occur.
-            If you need to select rows consider to use checkbox or radio_input parameters - **Default:** None
+                If you need to select rows consider to use checkbox or radio_input parameters - **Default:** None
             :type click_cell: str
             :param checkbox: If True/False, toggles checkbox to that state - **Default:** None
             :type checkbox: bool
@@ -1981,7 +1992,7 @@ class Poui():
             :param match_all: If True, performs action on all matching rows. If False, only first match - **Default:** False
             :type match_all: bool
             :param icon_class: Icon class name to click within the row. Supports partial class name
-            matching (e.g., 'arrow-up-right', 'ph-arrow-up-right', 'an-arrow-up-right') - **Default:** None
+                matching (e.g., 'arrow-up-right', 'ph-arrow-up-right', 'an-arrow-up-right') - **Default:** None
             :type icon_class: str
 
             Usage:
@@ -2047,26 +2058,66 @@ class Poui():
         return self.__poui._clear_table_selection(table_number=table_number, selection_type=selection_type)
 
 
-    def CheckResult(self, field=None, user_value=None, po_component='po-input', position=1):
+    def CheckResult(self, field=None, user_value=None, po_component='po-input', position=1,
+                    grid=False, line=1, grid_number=1):
         """
         Checks if a field has the value the user expects.
 
         :param field: The field or label of a field that must be checked.
+         For a nameless column (e.g. colored status), leave it empty and select the column with ``position``
+         ex: CheckResult(field="", user_value="Red", grid=True, position=1)
         :type field: str
         :param user_value: The value that the field is expected to contain.
         :type user_value: str
-        :param po_component:  POUI component name that you want to check content on screen
+        :param po_component:  POUI component name that you want to check content on screen. Ignored when ``grid`` is True. - **Default:** 'po-input'
         :type po_component: str
-        :param position: Position which element is located. - **Default:** 1
+        :param position: Which occurrence of the column to use when the grid has more than one column
+         with the same label (including nameless columns), 1-based. - **Default:** 1
         :type position: int
+        :param grid: Boolean if this is a grid field or not. - **Default:** False
+        :type grid: bool
+        :param line: Grid line that contains the column field to be checked, 1-based. - **Default:** 1
+        :type line: int
+        :param grid_number: Grid number of which grid should be checked when there are multiple grids on the same screen, 1-based. - **Default:** 1
+        :type grid_number: int
+
+        .. note::
+            When ``grid`` is True the check is **queued**, not evaluated immediately.
+            Call :func:`LoadGrid` afterwards to run the queued grid checks.
 
         Usage:
 
         >>> # Calling method to check a value of a field:
         >>> oHelper.CheckResult("Código", "000001", 'po-input')
+        >>> #-----------------------------------------
+        >>> # Calling method to check a field that is on the first line of a grid:
+        >>> oHelper.CheckResult("Código", "000001", grid=True, line=1)
+        >>> oHelper.LoadGrid()
+        >>> #-----------------------------------------
+        >>> # Calling method to check a field on the second line of the second grid of the screen:
+        >>> oHelper.CheckResult("Pedido", "000001", grid=True, line=2, grid_number=2)
+        >>> oHelper.LoadGrid()
+        >>> #-----------------------------------------
+        >>> # Calling method to check the 2nd column that shares the same label:
+        >>> oHelper.CheckResult("Valor", "100,00", grid=True, line=1, position=2)
+        >>> oHelper.LoadGrid()
 
         """
-        self.__poui.CheckResult(field, user_value, po_component, position)
+        self.__poui.CheckResult(field, user_value, po_component, position, grid, line, grid_number)
+
+    def LoadGrid(self):
+        """
+        Runs all the queued grid actions (input and check) and empties the queues.
+
+        Must be called after ``CheckResult`` (and ``SetValue``) calls that set ``grid=True``.
+
+        Usage:
+
+        >>> # After CheckResult:
+        >>> oHelper.CheckResult("Código", "000001", grid=True, line=1)
+        >>> oHelper.LoadGrid()
+        """
+        self.__poui.LoadGrid()
 
     def GetUrl(self, url):
         """
@@ -2269,11 +2320,13 @@ class Poui():
         https://po-ui.io/documentation/po-lookup
 
         :param label: field from lookup input
-        :type: str
+        :type label: str
         :param search_value: Value to input in search field
-        :type: str
-        :return:
+        :type search_value: str
+        :return: None
+
         Usage:
+
         >>> # Call the method:
         >>> oHelper.ClickLookUp("Base de Atendimento", "006TE - PLS_08")
         >>> oHelper.ClickLookUp("Base de Atendimento")
@@ -2289,26 +2342,30 @@ class Poui():
         visible link text and/or the element's `href` attribute. When multiple elements match, the
         `position` parameter selects which occurrence to click (1-based).
 
-        Parameters
+        **Parameters**
+
         :param text: Visible text of the link to click. If empty, text matching is ignored.
         :type text: str
         :param href: Destination URL (`href` attribute) to match. Can be a relative or absolute URL.
         :type href: str
         :param position: 1-based index of the occurrence to click when several elements match - Default: 1
         :type position: int
-        :param contains:    If False (default) the method requires an exact match of `text` or `href`;
-                            If True the method accepts a substring match.
+        :param contains: If False (default) the method requires an exact match of `text` or `href`;
+            If True the method accepts a substring match.
         :type contains: bool
 
-        Behavior
+        **Behavior**
+
         - If only `text` is provided, matching is performed on the element's visible text.
         - If only `href` is provided, matching is performed solely on the `href` attribute.
         - If both `text` and `href` are provided, the method filters first by visible text, then by the destination URL (`href`).
 
-        Returns
+        **Returns**
+
         :return: None
 
-        Examples
+        **Examples**
+
         >>> # Click by visible text
         >>> oHelper.ClickLink('PO Link')
 
@@ -2335,9 +2392,9 @@ class Poui():
 
         Usage:
         >>> # Call the method:
-        >>> oHelper.Switch(label='Codigo')
-        >>> oHelper.Switch(label='Ativo', position=2)
-        >>> oHelper.Switch(label='Ver Sld Alt', value=False)
+        >>> oHelper.ClickSwitch(label='Codigo')
+        >>> oHelper.ClickSwitch(label='Ativo', position=2)
+        >>> oHelper.ClickSwitch(label='Ver Sld Alt', value=False)
 
         """
 
@@ -2402,6 +2459,16 @@ class Poui():
         ...     }
         ... ]
         >>> oHelper.FilterBrowse(filters)
+
+        >>> # Lookup field with several columns: the value is a dict of column/value pairs
+        >>> filters = [
+        ...     {
+        ...         'Asset': {'Asset Code': 'ATF_APT001', 'Item': '0003'}
+        ...     }
+        ... ]
+        >>> oHelper.FilterBrowse(filters)
+
+        A dict value is only supported for lookup fields. For any other field type, an error (log_error) is raised.
         """
         self.config._flag_is_new_browse = True
         self.__poui._set_browse_filters(filters)
@@ -2417,28 +2484,37 @@ class Poui():
         """
         self.__poui._remove_filters_from_browse()
 
-    def ClickLookUpThf(self, label: str, search_value: str, search_column: str = '', position: int = 1) -> None:
+    def ClickLookUpThf(self, label: str, search_value: Union[str, Dict[str, str]], search_column: str = '', position: int = 1) -> None:
         """
         Click on THF (Totvs Lookup Field) advanced lookup to search and select a value.
         
-        This method automates the complete THF lookup workflow: opening the advanced search dialog,
-        optionally filtering by column, entering search criteria, executing the search, and selecting
-        the desired record from the results.
+        This method automates the THF lookup workflow. Without search_column, a str value is only typed in the
+        field and the first item of the suggestion list is selected. With search_column, or with a dict value,
+        the advanced search dialog is used to search and select the desired record.
         
         Workflow:
+        A str without search_column (quick fill, no advanced search):
+        1. Fills the lookup input field with search_value
+        2. Selects the first item of the list
+        
+        A str with search_column, or a dict (advanced search):
         1. Clicks on the lookup input field
         2. Triggers the advanced search dialog
-        3. Optionally filters by column (if search_column is provided)
-        4. Fills the search input with search_value
+        3. Selects the column of the search filter at the top (the search_column, or the first key of the dict)
+        4. Fills the search input with the value of that column (the first value of the dict)
         5. Clicks the search icon
-        6. Selects the first matching row from results
-        7. Confirms the selection by clicking the Select button
+        6. Looks for the row that matches all the column/value pairs, loading more results when needed
+        7. Marks the radio button of that row
+        8. Confirms the selection by clicking the Select button
         
         :param label: The label or name of the lookup field to interact with. Must match the field label visible on the screen.
         :type label: str
-        :param search_value: The value to search for in the advanced search dialog. Will be entered in the search input field.
-        :type search_value: str
-        :param search_column: Optional column name to apply filter before searching. If empty, no column filter is applied. Use when you need to restrict search to a specific column. - **Default:** '' (empty string)
+        :param search_value: The value to search for, as a str or a dict.
+                             A str with search_column performs the advanced search, equivalent to a dict with a single pair.
+                             A str without search_column only fills the field and selects the first item of the list, without advanced search.
+                             A dict maps column names to values: the first pair filters the advanced search and all pairs select the row.
+        :type search_value: str or dict[str, str]
+        :param search_column: Optional column name to apply filter before searching. If empty, no column filter is applied. Use when you need to restrict search to a specific column. Ignored when search_value is a dict. - **Default:** '' (empty string)
         :type search_column: str
         :param position: Position of the field when multiple fields with the same label exist on the same screen. 1-based indexing. - **Default:** 1
         :type position: int
@@ -2459,6 +2535,16 @@ class Poui():
         
         >>> # Complex example - filtered search at specific position
         >>> oHelper.ClickLookUpThf(label='Customer', search_value='Acme Corp', search_column='Name', position=1)
+
+        >>> # Multi-column lookup - the first pair filters the search, all pairs select the row
+        >>> oHelper.ClickLookUpThf(label='Asset', search_value={'Asset Code': 'ATF_APT001', 'Item': '0003'})
+
+        >>> # A str with search_column is equivalent to a dict with a single pair
+        >>> oHelper.ClickLookUpThf(label='Asset', search_value='ATF_APT001', search_column='Asset Code')
+        >>> oHelper.ClickLookUpThf(label='Asset', search_value={'Asset Code': 'ATF_APT001'})
+
+        >>> # A str without search_column only fills the field and picks the first item of the list (no advanced search)
+        >>> oHelper.ClickLookUpThf(label='Asset', search_value='ATF_APT001')
         
         :raises Exception: If the lookup field is not found or interaction fails. Error details will be logged.
         """

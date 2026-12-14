@@ -26,7 +26,7 @@ from datetime import datetime
 from tir.technologies.core.logging_config import logger
 import pathlib
 import json
-from typing import List
+from typing import Dict, List, Union
 
 def count_time(func):
     """
@@ -95,7 +95,6 @@ class PouiInternal(Base):
         self.grid_input = []
         self.down_loop_grid = False
         self.num_exec = NumExec()
-        self.restart_counter = 0
         self.used_ids = {}
         self.tss = False
         self.restart_coverage = True
@@ -113,6 +112,7 @@ class PouiInternal(Base):
             "input":"[class*='po-input'], thf-lookup, .po-search-input"
         }
         self.closed_user_guide_routines = []
+        self.selected_routines_module = []
         
         if not Base.driver:
             Base.driver = self.driver
@@ -1535,25 +1535,61 @@ class PouiInternal(Base):
 
         return web_value
 
-    def CheckResult(self, field, user_value, po_component, position):
+    def CheckResult(self, field, user_value, po_component='po-input', position=1,
+                    grid=False, line=1, grid_number=1):
         """
         Checks if a field has the value the user expects.
 
         :param field: The field or label of a field that must be checked.
+         For a nameless column (e.g. colored status), leave it empty and select the column with ``position``
+         ex: CheckResult(field="", user_value="Red", grid=True, position=1)
         :type field: str
         :param user_value: The value that the field is expected to contain.
         :type user_value: str
-        :param po_component:  POUI component name that you want to check content on screen
+        :param po_component:  POUI component name that you want to check content on screen. Ignored when ``grid`` is True. - **Default:** 'po-input'
         :type po_component: str
+        :param position: Which occurrence of the column to use when the grid has more than one column
+         with the same label (including nameless columns), 1-based. - **Default:** 1
+        :type position: int
+        :param grid: Boolean if this is a grid field or not. - **Default:** False
+        :type grid: bool
+        :param line: Grid line that contains the column field to be checked, 1-based. - **Default:** 1
+        :type line: int
+        :param grid_number: Grid number of which grid should be checked when there are multiple grids on the same screen, 1-based. - **Default:** 1
+        :type grid_number: int
+
+        .. note::
+            When ``grid`` is True the check is **queued**, not evaluated immediately.
+            You must call :func:`LoadGrid` afterwards to run the queued grid checks.
 
         Usage:
 
         >>> # Calling method to check a value of a field:
         >>> oHelper.CheckResult("Código", "000001", 'po-input')
+        >>> #-----------------------------------------
+        >>> # Calling method to check a field that is on the first line of a grid:
+        >>> oHelper.CheckResult("Código", "000001", grid=True, line=1)
+        >>> oHelper.LoadGrid()
+        >>> #-----------------------------------------
+        >>> # Calling method to check a field on the second line of the second grid of the screen:
+        >>> oHelper.CheckResult("Pedido", "000001", grid=True, line=2, grid_number=2)
+        >>> oHelper.LoadGrid()
+        >>> #-----------------------------------------
+        >>> # Calling method to check the 2nd column that shares the same label:
+        >>> oHelper.CheckResult("Valor", "100,00", grid=True, line=1, position=2)
+        >>> oHelper.LoadGrid()
 
         """
 
-        if po_component == 'po-input':
+        current_value = ''
+
+        if grid:
+            # Deferred/queued model (mirrors webapp_internal): grid checks are not
+            # evaluated at call time. The field is queued in ``grid_check`` and the
+            # actual read/compare happens when ``LoadGrid`` is called.
+            self.check_grid_appender(line, field, user_value, grid_number, position)
+            return
+        elif po_component == 'po-input':
             po_component = "[class*='po-input']"
             input_field = self.return_input_element(field, position, term=po_component)
             input_field_element = lambda: self.soup_to_selenium(input_field, twebview=True)
@@ -1561,6 +1597,182 @@ class PouiInternal(Base):
                 current_value = self.get_web_value(input_field_element())
 
         self.log_result(field, user_value, current_value)
+
+    def check_result_grid(self, field, line=1, grid_number=1, position=1):
+        """
+        [Internal]
+
+        Reads a cell value from a POUI/Kendo grid (``po-table, kendo-grid``) using only
+        POUI helpers and BeautifulSoup, mirroring the concept of ``webapp_internal.check_grid``
+        (value captured via ``cell.text.strip()``) but without any dependency on webapp_internal.
+
+        :param field: Column label to be read. Empty string targets a nameless column (e.g. colored status).
+        :type field: str
+        :param line: Grid line to read, 1-based. - **Default:** 1
+        :type line: int
+        :param grid_number: Grid index when multiple grids exist on screen, 1-based. - **Default:** 1
+        :type grid_number: int
+        :param position: Which occurrence of the column to use when the grid has more than one column
+         with the same label (including nameless status columns), 1-based. Resolved by
+         ``get_headers_from_grids``. - **Default:** 1
+        :type position: int
+
+        :return: The captured cell text. Empty string is a legitimate value.
+        :rtype: str
+        """
+        logger().info(f"CheckResult grid: reading cell (column='{field}', line={line})")
+
+        if line < 1 or grid_number < 1 or position < 1:
+            self.log_error(f"CheckResult grid: invalid parameters "
+                           f"(line={line}, grid={grid_number}, position={position}). "
+                           f"'line', 'grid_number' and 'position' must be greater than or equal to 1.")
+
+        selector = self.grid_selectors["grid_containers"]
+        self.wait_element(term=selector, scrap_type=enum.ScrapType.CSS_SELECTOR)
+
+        normalized_field = field.strip().lower() if field else ""
+        endtime = time.time() + self.config.time_out
+        current_value = ""
+        available_columns = []
+        found = False
+
+        while time.time() < endtime and not found:
+            table = self.return_table(selector=selector, table_number=grid_number)
+            if not table:
+                continue
+
+            # 'column_name' + 'position' let get_headers_from_grids disambiguate duplicated
+            # (or nameless) column labels, returning the correct index for the chosen occurrence.
+            headers = self.get_headers_from_grids(table, column_name=field.strip(), position=position)
+            if not headers or not headers[0]:
+                continue
+            available_columns = list(headers[0].keys())
+
+            rows = table.select('tbody tr')
+            if len(rows) < line:
+                continue
+
+            cells = rows[line - 1].select('td')
+            column_index = headers[0].get(normalized_field)
+            if column_index is None or column_index < 0 or column_index >= len(cells):
+                continue
+
+            try:
+                current_value = cells[column_index].text.strip()
+            except (StaleElementReferenceException, AttributeError):
+                continue
+
+            found = True
+
+        if not found:
+            if normalized_field and normalized_field not in available_columns:
+                self.log_error(f"CheckResult grid: column '{field}' was not found in the grid. "
+                               f"Available columns: {available_columns}")
+            self.log_error(f"CheckResult grid: could not read the cell within the timeout "
+                           f"(column='{field}', line={line}, grid={grid_number}, position={position}).")
+
+        logger().info(f"CheckResult grid: collected value '{current_value}' "
+                       f"(column='{field}', line={line}, grid={grid_number}).")
+        return current_value
+
+    def check_grid_appender(self, line, column, value=None, grid_number=1, position=1, ignore_case=True):
+        """
+        [Internal]
+
+        Adds a value to the check queue of a grid, to be consumed later by ``LoadGrid``.
+
+        Mirrors the concept of ``webapp_internal.check_grid_appender``. Note that, unlike
+        the webapp (which stores 0-based indices), the POUI queue keeps ``line``,
+        ``grid_number`` and ``position`` as 1-based values, because they are handed
+        straight to ``check_result_grid``, which already works with 1-based indices.
+
+        :param line: The grid line to be checked, 1-based.
+        :type line: int
+        :param column: The column label to be checked.
+        :type column: str
+        :param value: The value that is expected.
+        :type value: str
+        :param grid_number: Which grid to use when multiple grids exist on the screen, 1-based. - **Default:** 1
+        :type grid_number: int
+        :param position: Occurrence of the column to use when the label repeats, 1-based. - **Default:** 1
+        :type position: int
+        :param ignore_case: Whether the comparison should ignore case. - **Default:** True
+        :type ignore_case: bool
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> self.check_grid_appender(1, "Código", "000001", 1)
+        """
+        self.grid_check.append([line, column, value, grid_number, position, ignore_case])
+
+    def create_x3_tuple(self):
+        """
+        [Internal]
+
+        Extension point for SX3 metadata loading in POUI.
+
+        Mirrors the concept of ``webapp_internal.create_x3_tuple``: it collects the field
+        codes currently queued for input/check and would return the x3 dictionaries
+        (field -> type / size / title). SX3 loading is **not** performed in POUI yet, so
+        this currently returns an empty tuple. Keeping the call inside ``LoadGrid`` lets
+        the grid flow evolve to use field metadata (masks, types, titles) without changing
+        its callers.
+
+        :return: A tuple of x3 dictionaries. Empty while SX3 loading is not implemented.
+        :rtype: tuple
+        """
+        inputs = list(map(lambda x: x[0], self.grid_input))
+        checks = list(map(lambda x: x[1], self.grid_check))
+        fields = list(filter(lambda x: x and "_" in x, inputs + checks))
+
+        # TODO: load SX3 metadata for `fields` (e.g. from core/data/sx3.csv) and return
+        # (field_to_type, field_to_size, field_to_title), as webapp_internal does.
+        x3_dictionaries = ()
+
+        if fields:
+            logger().debug(f"LoadGrid: {len(fields)} field(s) look like x3 codes; "
+                           f"SX3 metadata loading is not implemented in POUI yet.")
+
+        return x3_dictionaries
+
+    def LoadGrid(self):
+        """
+        Runs all queued grid actions (input and check) and empties the queues afterwards.
+
+        Must be called after ``SetValue`` and ``CheckResult`` calls that set ``grid=True``.
+        This mirrors the webapp flow so scripts keep the same shape across technologies.
+
+        Usage:
+
+        >>> # After CheckResult:
+        >>> oHelper.CheckResult("Código", "000001", grid=True, line=1)
+        >>> oHelper.LoadGrid()
+        """
+        # SX3 metadata foundation (currently a no-op in POUI, see create_x3_tuple).
+        self.create_x3_tuple()
+
+        for field in self.grid_check:
+            line, column, value, grid_number, position, ignore_case = field
+            logger().info(f"Checking grid field value: {column}")
+            current_value = self.check_result_grid(column, line, grid_number, position)
+            self.log_result(column, value, current_value)
+
+        self.clear_grid()
+
+    def clear_grid(self):
+        """
+        [Internal]
+
+        Empties the grid input and check queues.
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> self.clear_grid()
+        """
+        self.grid_input = []
+        self.grid_check = []
 
     def log_result(self, field, user_value, captured_value):
         """
@@ -2013,7 +2225,7 @@ class PouiInternal(Base):
                 else:
                     return list(filter(lambda x: term.lower() in x.text.lower(), container.select("div > *")))
             elif (scrap_type == enum.ScrapType.CSS_SELECTOR):
-                return container.select(term)
+                return list(filter(lambda x: self.element_is_displayed(x, twebview=twebview), container.select(term)))
             elif (scrap_type == enum.ScrapType.MIXED and optional_term is not None):
                 if not twebview:
                     return self.filter_label_element(term, container, twebview=twebview, label_selector=optional_term, position=position)
@@ -2487,7 +2699,7 @@ class PouiInternal(Base):
                 if presence:
                     self.log_error(f"Element '{term}' not found!")
                 else:
-                    self.log_error(f"Unexpected element '{term}' found!")
+                    self.log_error(f"Element '{term}' remained on screen until timeout (expected it to disappear)!")
 
         presence_endtime = time.time() + 10
         if presence:
@@ -2774,7 +2986,7 @@ class PouiInternal(Base):
         except AttributeError:
             return self.search_element_position(label_text)
             
-    def log_error(self, message, new_log_line=True, skip_restart=False, restart_counter_param=None):
+    def log_error(self, message, new_log_line=True, skip_restart=False):
         """
         [Internal]
 
@@ -2792,7 +3004,7 @@ class PouiInternal(Base):
         """
 
         from tir.technologies.core.events import emit
-        emit('webapp.log_error', message=message, new_log_line=new_log_line, skip_restart=skip_restart, restart_counter_param=restart_counter_param)
+        emit('webapp.log_error', message=message, new_log_line=new_log_line, skip_restart=skip_restart)
 
         return
     
@@ -2814,6 +3026,7 @@ class PouiInternal(Base):
         self.message = log_message
         self.expected = False
         self.log.seconds = self.log.set_seconds(self.log.initial_time)
+        self.log.initial_time = datetime.today()
         self.log.testcase_seconds = self.log.set_seconds(self.log.testcase_initial_time)
         self.log.ct_method, self.log.ct_number = self.log.ident_test()
 
@@ -2830,6 +3043,7 @@ class PouiInternal(Base):
             self.log.new_line(False, log_message)
         if proceed_action() and self.log.has_csv_condition():
             self.log.generate_log()
+        self.errors = []
         if not self.config.skip_restart and len(self.log.list_of_testcases()) > 1 and self.config.initial_program != '':
             self.restart()
         elif self.config.coverage and self.config.initial_program != '':
@@ -2957,6 +3171,7 @@ class PouiInternal(Base):
         self.expected = expected
         log_message = f"{self.log.ident_test()[1]} - "
         self.log.seconds = self.log.set_seconds(self.log.initial_time)
+        self.log.initial_time = datetime.today()
 
         if self.grid_input or self.grid_check:
             self.log_error("Grid fields were queued for input/check but weren't added/checked. Verify the necessity of a LoadGrid() call.")
@@ -3083,7 +3298,12 @@ class PouiInternal(Base):
             element_selenium = element
 
         if element_selenium:
-            return element_selenium.is_displayed()
+            try:
+                return element_selenium.is_displayed()
+            except StaleElementReferenceException:
+                # Transient elements (e.g. po-loading) can leave the DOM between the lookup and the check.
+                logger().debug("element_is_displayed: element is stale, considering it not displayed.")
+                return False
         else:
             return False
 
@@ -3234,6 +3454,9 @@ class PouiInternal(Base):
 
         except TimeoutException as e:
             logger().exception(f"Warning waint_until_to TimeoutException - Expected Condition: {expected_condition}")
+            pass
+        except StaleElementReferenceException as e:
+            logger().exception(f"Element is stale, skipping...")
             pass
 
         if timeout:
@@ -3425,12 +3648,13 @@ class PouiInternal(Base):
 
         :param base_file: Base file that reflects the expected. If doesn't exist make a copy of auto and then rename to base
         :param current_file: Current file recently impressed, this file is use to generate file_auto automatically.
+        :return: None
+
         >>> # File example:
         >>> # acda080rbase.##r
         >>> # acda080rauto.##r
         >>> # Calling the method:
         >>> self.oHelper.ReportComparison(base_file="acda080rbase.##r", current_file="acda080rauto.##r")
-        :return:
         """
 
         message = ""
@@ -3840,6 +4064,16 @@ class PouiInternal(Base):
                     map(lambda x: x.find('po-field-container').select('span, label')[0], po_component_filtered))))
             else:
                 po_component_span = list(filter(lambda x: field.lower() in x.text.lower(), po_component))
+
+                # Prefers elements whose text is equal to the field (e.g. "Liquidar" instead of "Reliquidar").
+                # Falls back to the "contains" result when there are not enough exact matches for the position.
+                exact_match = list(filter(lambda x: x.text.strip().lower() == str(field).strip().lower(), po_component_span))
+                if len(exact_match) > position:
+                    po_component_span = exact_match
+                    logger().debug(f"'{field}': exact match")
+                elif po_component_span:
+                    logger().debug(f"'{field}': partial match")
+
                 if len(po_component_span) > 1:
                     has_index = list(filter(lambda x: self.return_index_element(x), po_component_span))
                     if has_index:
@@ -3853,7 +4087,7 @@ class PouiInternal(Base):
         if hasattr(element.find_parent('div', {'tabindex': '-1'}), 'attr'):
             return element if element.find_parent('div', {'tabindex': '-1'}) else None
 
-    def _po_loading(self, selector: str = '') -> None:
+    def _po_loading(self, selector: str = '', timeout_appear: int = 15) -> None:
         """
         [Internal]
         
@@ -3884,27 +4118,31 @@ class PouiInternal(Base):
         logger().info("Waiting loading...")
 
         main_container = selector or 'body'
+        term_loading = 'po-loading'
         
         # Wait up to 15 seconds for po-loading to appear
         loading_found = self.wait_element_timeout(
-            term='po-loading',
+            term=term_loading,
             scrap_type=enum.ScrapType.CSS_SELECTOR,
-            timeout=15,
+            timeout=timeout_appear,
             main_container=main_container,
+            twebview=True
         )
         
         # If po-loading was found, wait for it to disappear
         if loading_found:
             logger().info("Po-loading found. Waiting for it to disappear...")
             self.wait_element(
-                term='po-loading',
+                term=term_loading,
                 scrap_type=enum.ScrapType.CSS_SELECTOR,
                 presence=False,
                 main_container=main_container,
-                check_error=False
+                check_error=False,
+                twebview=True
             )
         else:
             logger().info("Po-loading not found, continuing without waiting...")
+            return
 
         logger().info("Loading finished!")
         
@@ -4019,7 +4257,7 @@ class PouiInternal(Base):
 
         self.poui_click(button_element, clicktype)
 
-    def ClickWidget(self, title, action, position):
+    def ClickWidget(self, title, action, position, radio_input=False):
         """
         Clicks on the Widget or Widget action of POUI component.
         https://po-ui.io/documentation/po-widget
@@ -4027,15 +4265,22 @@ class PouiInternal(Base):
         :param tittle: Widget text title that you want to click.
         :param action: The name of action to be clicked
         :param position: Position which element is located. - **Default:** 1
+        :param radio_input: If True, after finding the Widget (or its action) element, searches for the radio input
+         (po-radio or input[type='radio']) inside it and clicks on it instead of the element itself.
+         If there is more than one radio, the first one is used. - **Default:** False
+        :type radio_input: bool
 
         Usage:
 
         >>> # Call the method:
         >>> oHelper.ClickWidget(title='LEad Time SC x PC', action='Detalhes', position=1)
+        >>> # Clicking on the radio input inside the Widget:
+        >>> oHelper.ClickWidget(title='LEad Time SC x PC', radio_input=True)
         :return:
         """
         position -= 1
         element = None
+        widget_found = False
 
         if not self.config.poui:
             self.twebview_context = True
@@ -4056,17 +4301,30 @@ class PouiInternal(Base):
                     po_widget = list(filter(lambda x: action.lower() in x.text.lower(), po_widget))
 
                 if po_widget:
-                    if len(po_widget) >= position:
+                    if len(po_widget) > position:
                         element = po_widget[position]
 
                         if action:
                             element = next(iter(list(filter(lambda x: action.lower() in x.text.lower(),
                                                             element.select("[class*='po-widget-action']")))), None)
+
+                        if element and radio_input:
+                            if not widget_found:
+                                widget_found = True
+                                logger().info("Searching for the radio input inside the Widget element")
+
+                            element = next(iter(element.select("po-radio, input[type='radio']")), None)
+
+                            if not element:
+                                time.sleep(1)
                     else:
                         self.log_error("Couldn't find element")
 
         if not element:
-            self.log_error("Couldn't find element")
+            if radio_input and widget_found:
+                self.log_error("Couldn't find radio input element in widget")
+            else:
+                self.log_error("Couldn't find element")
 
         self.poui_click(element)
 
@@ -4127,11 +4385,14 @@ class PouiInternal(Base):
 
         :param content: Content to be Search.
         :type content: str
+        :param placeholder: Placeholder of the search input, used to select it when there is more than one.
+        :type placeholder: str
+        :return: None
+
         Usage:
 
         >>> # Call the method:
         >>> oHelper.POSearch(content='Content to be Search')
-        :return: None
         """
         element = None
 
@@ -4487,8 +4748,8 @@ class PouiInternal(Base):
             columns_numbers = list(map(lambda x: headers[grid_number][x], expected_columns))
 
             if difference:
-                logger.warning(f"Columns '{difference}' not found in table")
-                return
+                logger().warning(f"Columns '{difference}' not found in table")
+                return []
 
         grid_rows = grid.select('tbody tr')
 
@@ -4497,7 +4758,7 @@ class PouiInternal(Base):
 
             if len(row_columns) < len(columns) or not row_columns:
                 self.log_error(f"There are not number of columns present in the grid")
-                return
+                return []
 
             filtered_columns = [row_columns[x] for x in columns_numbers] if columns_numbers else row_columns
             if filtered_columns:
@@ -4508,6 +4769,8 @@ class PouiInternal(Base):
                     matching_row_indices.append(grid_rows.index(row))
                     if not match_all:
                         return matching_row_indices
+
+        return matching_row_indices
 
 
     def _find_matching_column(self, grid_headers, column_name):
@@ -4840,7 +5103,7 @@ class PouiInternal(Base):
 
     def return_table(self, selector, table_number):
 
-        table_number -= 1
+        table_number -= 1 if table_number > 0 else 0
 
         self._po_loading()
         tables = []
@@ -5082,22 +5345,24 @@ class PouiInternal(Base):
         '''Select a value for list combo inputs.
 
         :param field: label of field
-        :type : str
+        :type field: str
         :param value: value to input on field
-        :type : str
-        :param position:
-        :type : int
-        :param second_value: value below the principal value (after the ":")
-        :type : str
+        :type value: str
+        :param position: position passed to the label lookup. - **Default:** 1
+        :type position: int
+        :param second_value: value below the principal value (after the ":"). Not every combo has it. When it is
+            informed without ``value``, the selection is not validated, because the field receives the principal
+            value of the item, which is unknown in that case.
+        :type second_value: str
         :param match_case: If True, requires exact normalized match; if False, allows partial normalized match.
-        :type : bool
-        :return:
+            The same rule is used to select the item and to check the value shown in the field after the selection.
+        :type match_case: bool
+        :return: None
         '''
 
         success = None
         position -= 1
         current_value = None
-        main_value = ''
 
         logger().info(f"Clicking on {field}")
         self.wait_element(term='po-combo')
@@ -5108,19 +5373,22 @@ class PouiInternal(Base):
                                             position=position, main_container='body')
             po_combo_displayeds = list(filter(lambda x: self.element_is_displayed(x), po_combo_list))
             if po_combo_displayeds:
-                po_combo_filtred = next(iter(filter(lambda x: self.filter_label_element(field.strip(), x),
+                po_combo_filtred = next(iter(filter(lambda x: self.filter_label_element(field.strip(), x, position + 1),
                                                     po_combo_displayeds)),None)
                 po_input = po_combo_filtred.find_next('input')
                 if po_input:
                     po_input_sel = self.soup_to_selenium(po_input, twebview=True)
                     match_mode = 1 if match_case else 2
 
-                    main_value = self.get_web_value(self.soup_to_selenium(po_input, twebview=True))
                     self.open_input_combo(po_combo_filtred)
                     self.send_keys(po_input_sel, value if value else second_value)
                     self.click_po_list_box(value, second_value, match_mode=match_mode)
                     current_value = self.get_web_value(self.soup_to_selenium(po_input, twebview=True))
-                    success = current_value.strip().lower() == main_value.strip().lower() if value else True
+                    # The input must show the requested option, compared with the same match mode used to select it.
+                    # second_value alone is not validated because the input receives the principal value, which is unknown then.
+                    success = self._match_po_item_value(value, current_value, match_mode) if value else True
+                    if not success:
+                        logger().debug(f"ClickCombo: field '{field}' shows '{current_value}', expected '{value}' (match mode {match_mode}).")
 
         if not success:
             self.log_error(f'Click on {value} of {field} Fail. Please Check')
@@ -5128,12 +5396,14 @@ class PouiInternal(Base):
     def click_po_list_box(self, value="", second_value="", program_call=False, match_mode=1) -> None:
         '''
         :param value: Value to select on po-list-box
-        :type str
+        :type value: str
         :param second_value: value below the principal value (after the ":")
-        :type : str
+        :type second_value: str
+        :param program_call: If True, clears the routine attributes of the config when the item is not found
+        :type program_call: bool
         :param match_mode: Matching strategy used to find the item. 1 = exact match, 2 = contains, 3 = program code match.
-        :type : int
-        :return:
+        :type match_mode: int
+        :return: None
         '''
         orig_value = value
         orig_second_value = second_value
@@ -5147,7 +5417,9 @@ class PouiInternal(Base):
             if program_call:
                 self.config.routine_type = ''
                 self.config.routine = ''
-            self.log_error(message, restart_counter_param=3 if self.log.get_testcase_stack() == 'setUpClass' else 0)
+            if self.log.get_testcase_stack() == 'setUpClass':
+                self.restart_counter = 3
+            self.log_error(message)
 
         po_item_list_div = po_item_list.find_next('div')
         self.scroll_to_element(self.soup_to_selenium(po_item_list_div, twebview=True))
@@ -5657,7 +5929,9 @@ class PouiInternal(Base):
             message = f"Item list '{program_desc}' not found!"
             self.config.routine_type = ''
             self.config.routine = ''
-            self.log_error(message, restart_counter_param=3 if self.log.get_testcase_stack() == 'setUpClass' else 0)
+            if self.log.get_testcase_stack() == 'setUpClass':
+                self.restart_counter = 3
+            self.log_error(message)
         item_list_data = self._get_item_list_data(po_item_list)
         return item_list_data.get('value').split('-')[0].strip().upper()
     
@@ -5728,7 +6002,7 @@ class PouiInternal(Base):
 
         if not success:
             self.restart_counter += 1
-            self.log_error('Home screen not found!', restart_counter_param=self.restart_counter)
+            self.log_error('Home screen not found!')
 
     def click_close_button_to_menu(self):
         """[Internal]
@@ -5837,7 +6111,7 @@ class PouiInternal(Base):
 
         self.set_program(program_name, program_desc, module)
 
-    def ensure_load_after_program(self, timeout: int = None) -> None:
+    def _ensure_load_after_program(self, timeout: int = None) -> None:
         """
         [Internal]
 
@@ -5862,8 +6136,8 @@ class PouiInternal(Base):
 
         Usage:
 
-        >>> self.ensure_load_after_program()
-        >>> self.ensure_load_after_program(timeout=90)
+        >>> self._ensure_load_after_program()
+        >>> self._ensure_load_after_program(timeout=90)
         """
 
         if timeout is None:
@@ -5871,13 +6145,14 @@ class PouiInternal(Base):
 
         # CSS selectors that identify each expected landing screen after opening
         # a routine. Adjust here if a new landing screen needs to be supported.
-        expected_screens = {
-            "browse": ("wa-tgrid, .dict-tgetdados, .dict-tcbrowse, .dict-tgrid, "
-                       ".dict-twbrowse, .dict-tsbrowse, .dict-msbrgetdbase, "
-                       ".dict-brgetddb, .dict-msselbr, thf-grid"),
+        expected_screens = {            
+            "new_browser": "po-table, kendo-grid, thf-grid",
+            "old_browser": "[style*='fwskin_seekbar_ico']",
             "wizard": "wa-dialog wa-stepper, wa-dialog [class*='wizard'], .twizard, .dict-msdialog",
-            "parameters": ("wa-dialog wa-text-input, wa-dialog .dict-tget, "
-                           ".tmodaldialog .tget"),
+            "parameters": "wa-dialog wa-text-input, wa-dialog .dict-tget, .tmodaldialog .tget",
+            "others": ("wa-tgrid, .dict-tgetdados, .dict-tcbrowse, .dict-tgrid, "
+                       ".dict-twbrowse, .dict-tsbrowse, .dict-msbrgetdbase, "
+                       ".dict-brgetddb, .dict-msselbr"),
         }
 
         logger().info("Ensuring the routine screen finished loading...")
@@ -5902,16 +6177,14 @@ class PouiInternal(Base):
             # Small delay so a late po-loading has time to appear on top of the
             # screen before we check for it, avoiding a false "ready" result.
             time.sleep(0.5)
-
-            loading = self.element_exists(term='po-loading',
-                                          scrap_type=enum.ScrapType.CSS_SELECTOR,
-                                          main_container='body',
-                                          check_error=False)
+            
+            if loaded_screen == 'new_browser':
+                self._po_loading(timeout_appear=5)
 
             # Ready only when an expected screen is rendered and nothing is
             # loading on top of it. While po-loading is present (even if it shows
             # up late) we keep waiting for the transition to finish.
-            if loaded_screen and not loading:
+            if loaded_screen:
                 break
 
             loaded_screen = None
@@ -5923,6 +6196,8 @@ class PouiInternal(Base):
             logger().warning("None of the expected screens (browse, wizard, "
                              "parameters) finished loading within the timeout of "
                              f"{timeout}s.")
+
+        return loaded_screen
 
     def set_program(self, program_name: str = "", program_desc: str = "", module: str = ""):
         
@@ -5940,11 +6215,11 @@ class PouiInternal(Base):
 
         success = False
         search_term = "[class*='card-wrapper']"
-        confirm_term = f"wa-button[caption='{self.language.confirm}']"
         match_mode = 1 if module or program_desc else 3     
         ele_hidden = None
         wtb_after = None    
-        parameter_routine = 'CFGX017'
+        parameter_routine = 'CFGX017'  
+        loaded_screen = None      
 
         self.wait_element(term=search_term, scrap_type=enum.ScrapType.CSS_SELECTOR, main_container='body')
         
@@ -5958,55 +6233,60 @@ class PouiInternal(Base):
                                                 main_container='body')), None)
         
         self.input_value(self.language.input_set_program, program_name or program_desc, 1, exec_enter_tab=False)
-        self._po_loading()
+        self._po_loading(timeout_appear=5)
 
         if not program_name and program_desc:
             self.config.routine = self._get_program_by_desc(program_desc)
+
+        user_and_program = (
+            self.config.user.strip(),
+            (program_name or self.config.routine or "").strip().upper()
+        )
         
-        logger().debug(f'Selecting the routine')
+        logger().debug(f'Selecting the routine...')
 
         self.click_po_list_box(value=program_desc, second_value=program_name, 
                                 program_call=True, match_mode=match_mode)
+
+        logger().debug(f'Routine selected!')
         
-        if program_name != parameter_routine:
+        # Module selection is performed only when the initial program is SIGAADV or SIGAMDI.
+        # Once a user has made a selection, it does not need to be selected again for that same user.
+        if (user_and_program not in self.selected_routines_module) and \
+           ((self.config.initial_program or '').lower().strip() in ['sigaadv', 'sigamdi']):
             self._select_routine_module(module)
+            self.selected_routines_module.append(user_and_program)
 
-        # -- Temporary code block --
-        confirm_button = lambda: self.get_current_DOM().select(confirm_term)
-        endtime = time.time() + (120 if program_name != parameter_routine else 5)
-        confirm_button_found = False
-        while time.time() < endtime:
-            logger().debug(f'Waiting for the confirm button.')
-
-            if confirm_button():
-                confirm_button_sel = lambda: self.soup_to_selenium(next(iter(confirm_button())))
-                self.click(confirm_button_sel())
-                logger().debug(f'Confirm button clicked.')
-                confirm_button_found = True
-                break
-            time.sleep(1)
-
-        if not confirm_button_found:
-            logger().debug(f'Confirm button not found within 30 seconds. Skipping.')
-        # -- --        
+        self._confirm_environment_modal(timeout=120 if program_name != parameter_routine else 5)
 
         self.wait_element_is_not_displayed(hide_element, timeout=60)
+        if (self.config.initial_program or '').lower().strip() == 'sigamdi':
+            time.sleep(1)
+            self.wait_element_is_not_displayed(hide_element, timeout=60)
         ele_hidden = not self.element_is_displayed(hide_element)
-        logger().debug(f'New home disappeared.')
+        logger().debug(f'New home disappeared!') if ele_hidden else logger().debug(f'New home did not disappear!')
 
-        endtime = time.time() + self.config.time_out
+        logger().debug(f'Waiting for a new tab to open...')
+        endtime = time.time() + self.config.time_out        
         while time.time() < endtime:
-            logger().debug(f'Waiting for a new tab to open.')
 
             wtb_after = get_wtb()
             if wtb_before != wtb_after:
                 break
+
+            # Some routines open the news screen before their tab is created,
+            # which blocks the tab from appearing until the screen is closed.
+            self.close_news_screen(check_error=False)
             time.sleep(1)
+
+        logger().debug(f'New tab opened!') if wtb_before != wtb_after else logger().debug(f'New tab did not open!')
 
         success = (ele_hidden) and (wtb_before != wtb_after)
 
         if program_name != parameter_routine:
+            logger().debug(f'Closing modals after accessing the routine...') 
             self.close_after_routine(program_name)
+            logger().debug(f'Modals closed!') 
 
         if not success:
             message = "Couldn't set the program."
@@ -6016,12 +6296,78 @@ class PouiInternal(Base):
             message = 'setUpClass - ' + message if self.log.get_testcase_stack() == 'setUpClass' else message
             self.assertTrue(False, message)
         
-        self.ensure_load_after_program()
+        loaded_screen = self._ensure_load_after_program()
 
-        if not program_name in self.closed_user_guide_routines:
+        if (user_and_program not in self.closed_user_guide_routines) and \
+           (loaded_screen == 'new_browser'):
             closed_user_guide = self._close_user_guide()
             if closed_user_guide:
-                self.closed_user_guide_routines.append(program_name)
+                self.closed_user_guide_routines.append(user_and_program)
+
+    def _confirm_environment_modal(self, timeout: int = 120) -> bool:
+        """
+        [Internal]
+
+        Waits for the environment confirmation modal ("TOTVS Linha Protheus." with
+        Data base/Grupo/Filial/Ambiente fields) that may appear after selecting a
+        routine on the New Home, and clicks on its confirm button.
+
+        The wait only happens when the initial program is SIGAADV or SIGAMDI.
+        For any other initial program the method returns immediately, without waiting.
+        If the modal does not appear within ``timeout`` the flow continues normally.
+
+        :param timeout: Maximum time, in seconds, to wait for the modal. - **Default:** 120
+        :type timeout: int
+        :return: True if the modal was found and its confirm button clicked, otherwise False.
+        :rtype: bool
+
+        Usage:
+
+        >>> self._confirm_environment_modal(timeout=120)
+        """
+
+        initial_program = (self.config.initial_program or '').strip().upper()
+        if (self.config.initial_program or '').lower().strip() not in ['sigaadv', 'sigamdi']:
+            return False
+
+        dialog_term = 'wa-dialog'
+        # Fields that identify the environment confirmation modal (same selectors used by
+        # filling_date/filling_group/filling_branch on webapp_internal).
+        required_fields = (
+            "[name='dDataBase'], [name='__dInfoData']",
+            "[name='cGroup'], [name='__cGroup']",
+            "[name='cFil'], [name='__cFil']",
+        )
+        confirm_term = f"wa-button[caption='{self.language.confirm}']"
+
+        # Elements whose nearest wa-dialog ancestor is the dialog itself
+        own_elements = lambda dialog, term: [el for el in dialog.select(term)
+                                             if el.find_parent(dialog_term) is dialog]
+        is_environment_modal = lambda dialog: all(own_elements(dialog, field) for field in required_fields)
+
+        logger().info(f"Waiting for the environment confirmation modal.")
+
+        start = time.time()
+        endtime = start + timeout
+        while time.time() < endtime:
+            dialogs = self.get_current_DOM().select(dialog_term)
+            modal = next(iter(filter(lambda d: is_environment_modal(d) and
+                                               self.element_is_displayed(d, twebview=False), dialogs)), None)
+            if modal:
+                confirm_button = next(iter(own_elements(modal, confirm_term)), None)
+                if confirm_button:
+                    elapsed = time.time() - start
+                    logger().info(f"Environment confirmation modal found after {elapsed:.1f}s "
+                                  f"Clicking on '{self.language.confirm}'.")
+                    self.click(self.soup_to_selenium(confirm_button))
+                    logger().debug("Environment confirmation modal: confirm button clicked.")
+                    return True
+            time.sleep(1)
+
+        elapsed = time.time() - start
+        logger().info(f"Environment confirmation modal not found after waiting {elapsed:.1f}s "
+                      f"(timeout: {timeout}s). Skipping.")
+        return False
 
     def _select_routine_module(self, module: str = None) -> None:
         """
@@ -6038,13 +6384,21 @@ class PouiInternal(Base):
         :return: None
         """
 
-        logger().info(f'Waiting for change module modal')
+        logger().info(f'Waiting for change module modal...')
+        
+        modal_found = False
 
-        endtime = time.time() + 30
+        endtime = time.time() + (self.config.time_out / 10)
         while time.time() < endtime:
 
-            if self.language.change_module in self.get_current_container().text:
-                logger().info(f'Changing module. Module: {module}')
+            container = self.get_current_container()
+
+            if not container:
+                time.sleep(1)
+                continue
+
+            if self.language.change_module in container.text:
+                logger().info(f'Change module modal found!')
 
                 if not module:
                     po_select = self.get_container_elements("po-select")
@@ -6060,14 +6414,22 @@ class PouiInternal(Base):
 
                 else:
                     value = module
+
+                logger().info(f'Selecting module {module}...')
                 
                 self.click_select(self.language.module, value, 1)
                 self.click_button(self.language.confirm)
+
+                modal_found = True
+
+                logger().info(f'Module selected!')
 
                 break
             
             time.sleep(1)
 
+        if not modal_found:
+            logger().info(f'Change module modal not found! Continuing execution...')
 
     def close_warning_screen_after_routine(self):
         from tir.technologies.core.events import emit
@@ -6086,9 +6448,9 @@ class PouiInternal(Base):
         emit('webapp.close_modal')
 
     def close_after_routine(self, program_name):
-        # Should close all 3 only for SIGAADV, but on new home they appear regardless of initial program
+        # Should close all 3 only for SIGAADV and SIGAMDI, but on new home they appear regardless of initial program
         self.close_warning_screen_after_routine()
-        if self.config.initial_program.lower() == 'sigaadv':
+        if (self.config.initial_program or '').lower().strip() in ['sigaadv', 'sigamdi']:
             self.close_coin_screen_after_routine()
             self.close_news_screen_after_routine()
 
@@ -6113,6 +6475,10 @@ class PouiInternal(Base):
     def close_screen_before_menu(self):
         from tir.technologies.core.events import emit
         emit('webapp.close_screen_before_menu')
+
+    def close_news_screen(self, check_error=True):
+        from tir.technologies.core.events import emit
+        emit('webapp.close_news_screen', check_error=check_error)
 
     def Setup(self, initial_program, date='', group='99', branch='01', module='', save_input=True):
         from tir.technologies.core.events import emit
@@ -6369,6 +6735,10 @@ class PouiInternal(Base):
 
                 logger().info(f"Field '{field}' identified as type: '{field_type}'")
 
+                if isinstance(value, dict) and field_type != 'thf-lookup':
+                    self.log_error(f"Field '{field}' is not a lookup. A dict value is only supported for lookup fields.")
+                    return
+
                 if field_type in ('po-input', 'po-datepicker'):
                     self._fill_input(input_element, value, field)
                     self._check_input_error_message(input_element)
@@ -6377,7 +6747,7 @@ class PouiInternal(Base):
                     self.click_select(field, value)
 
                 elif field_type == 'thf-lookup':
-                    self._fill_lookup_input(input_element, value, field)
+                    self._set_lookup_field(input_element, value, field)
 
                 else:
                     logger().warning(f"Unknown field type '{field_type}' for field '{field}'. Trying default input fill.")
@@ -6466,6 +6836,9 @@ class PouiInternal(Base):
 
         log_message = "Closing user guide..." if not success else "User guide not found!"
         logger().info(log_message)
+
+        if success:
+            return success
         
         while time.time() < endtime and not success:
 
@@ -6609,6 +6982,341 @@ class PouiInternal(Base):
         return None
 
 
+    def _normalize_lookup_value(self, value, field: str = ''):
+        """
+        [Internal]
+
+        Normalizes the value informed for a thf-lookup field to ``str`` or ``dict`` of ``str``.
+
+        :param value: Value informed by the user. ``str`` or ``dict`` (column -> value).
+        :type value: str or dict
+        :param field: Field label, used in log messages. - **Default:** '' (empty string)
+        :type field: str
+        :return: The value as ``str``, or a new ``dict`` with keys and values as ``str`` keeping the
+            original order. Returns ``None`` after logging an error when the value is ``None``,
+            when a ``dict`` key or value is ``None``, or when the ``dict`` is empty.
+        :rtype: str or dict
+
+        Usage:
+
+        >>> # Called internally
+        >>> self._normalize_lookup_value({'code': 1, 'name': 'abc'}, 'Customer')
+        """
+        none_message = f"Lookup field '{field}' received None. Inform a str or a dict."
+
+        if value is None:
+            self.log_error(none_message)
+            return
+
+        if isinstance(value, dict):
+            if not value:
+                self.log_error(f"Lookup field '{field}' received an empty dict. Inform at least one column/value pair.")
+                return
+
+            normalized = {}
+            for column, column_value in value.items():
+                if column is None or column_value is None:
+                    self.log_error(none_message)
+                    return
+                normalized[str(column)] = str(column_value)
+            return normalized
+
+        return str(value)
+
+
+    def _set_lookup_field(self, input_element, value, field: str = '', search_column: str = '') -> None:
+        """
+        [Internal]
+
+        Sets a thf-lookup field choosing between the quick fill and the advanced search.
+
+        A ``str`` value without ``search_column`` is typed in the field and the first matching
+        suggestion is clicked. A ``dict`` value (column -> value), or a ``str`` value with
+        ``search_column``, is selected through the advanced search modal.
+
+        :param input_element: Input element of the lookup field.
+        :type input_element: bs4.element.Tag
+        :param value: Value to be set. ``str`` or ``dict`` (column -> value).
+        :type value: str or dict
+        :param field: Field label, used in log messages. - **Default:** '' (empty string)
+        :type field: str
+        :param search_column: Column used to filter the advanced search when ``value`` is a ``str``.
+            It is ignored when ``value`` is a ``dict``. - **Default:** '' (empty string)
+        :type search_column: str
+        :return: None
+        :rtype: None
+
+        Usage:
+
+        >>> # Called internally
+        >>> self._set_lookup_field(input_element, {'code': '000001', 'name': 'abc'}, 'Customer')
+        """
+        value = self._normalize_lookup_value(value, field)
+        if value is None:
+            return
+
+        if isinstance(value, dict):
+            if search_column:
+                logger().info(f"Lookup field '{field}' received a dict, so search_column '{search_column}' is ignored.")
+            criteria = value
+        elif search_column:
+            criteria = {str(search_column): value}
+        else:
+            self._fill_lookup_input(input_element, value, field)
+            return
+
+        self._open_lookup_advanced_search(input_element)
+        self._select_lookup_advanced_row(criteria, field)
+
+
+    def _open_lookup_advanced_search(self, input_element) -> None:
+        """
+        [Internal]
+
+        Opens the advanced search modal of a thf-lookup field.
+
+        Clicks the lookup input, clicks the advanced search option of its menu and waits for the loading to finish.
+
+        :param input_element: Input element of the lookup field.
+        :type input_element: bs4.element.Tag
+        :return: None
+        :rtype: None
+
+        Usage:
+
+        >>> # Called internally
+        >>> self._open_lookup_advanced_search(input_element)
+        """
+        self._click_input(input_element)
+        self._click_lookup_item(self.language.perform_advanced_search)
+        self._po_loading()
+
+
+    def _select_lookup_search_column(self, column: str, field: str = '') -> None:
+        """
+        [Internal]
+
+        Selects a column in the search filter dropdown of the lookup advanced search modal.
+
+        Opens the first visible po-dropdown of the current container, reads the visible po-item-list
+        entries and clicks the one whose text matches the column (case-insensitive, ignoring
+        leading and trailing spaces). The dropdown opening is retried for up to ``config.time_out / 3``.
+        If the column is not among the items, ``log_error`` lists the available columns.
+
+        :param column: Column name to select in the search filter.
+        :type column: str
+        :param field: Field label, used in log messages. - **Default:** '' (empty string)
+        :type field: str
+        :return: None
+        :rtype: None
+
+        Usage:
+
+        >>> # Called internally
+        >>> self._select_lookup_search_column('Code', 'Asset')
+        """
+        term = 'po-dropdown'
+        item_term = 'po-item-list'
+        click_type = 1
+        dropdown_selenium = None
+
+        self.wait_element(term=term, scrap_type=enum.ScrapType.CSS_SELECTOR)
+
+        logger().info(f"Selecting lookup search column: {column}")
+
+        endtime = time.time() + (self.config.time_out / 3)
+        while time.time() < endtime:
+            dropdown_soup = self.get_container_elements(term, select_all=False, filter_displayeds=True)
+            if dropdown_soup:
+                dropdown_selenium = self.soup_to_selenium(dropdown_soup, twebview=True)
+                if self.get_dropdown_state(dropdown_selenium) == 'open':
+                    break
+                dropdown_button = dropdown_selenium.find_elements(By.CSS_SELECTOR, 'div')
+                if dropdown_button:
+                    self.click(dropdown_button[0], click_type=enum.ClickType(click_type))
+                    click_type = click_type + 1 if click_type < 3 else 1
+            time.sleep(1)
+
+        if not dropdown_selenium or self.get_dropdown_state(dropdown_selenium) != 'open':
+            self.log_error(f"Couldn't open the lookup search filter of '{field}'.")
+            return
+
+        items = self.get_container_elements(item_term, filter_displayeds=True) or []
+        wanted = column.lower().strip()
+        item = next((x for x in items if x.text.lower().strip() == wanted), None)
+
+        if not item:
+            available = [x.text.strip() for x in items]
+            self.log_error(f"Column '{column}' not found in the lookup search filter of '{field}'. "
+                           f"Available columns: {available}")
+            return
+
+        self.poui_click(item)
+
+
+    def _load_more_lookup_results(self, current_rows: int) -> bool:
+        """
+        [Internal]
+
+        Clicks the "show more" button of the lookup advanced search modal and waits for new rows.
+
+        The button is found by its ``data-thf-element="grid-show-more-button"`` attribute, so the
+        method does not depend on the language. It returns False without clicking when the button
+        does not exist or is disabled (the inner ``button`` has the ``disabled`` attribute; without
+        it, the button is enabled). After the click, it waits
+        for the loading to end and then for up to ``min(5, remaining time of config.time_out)``
+        seconds, in steps of 0.5 second, for the ``tbody > tr`` count to exceed ``current_rows``.
+
+        :param current_rows: Number of rows (``tbody > tr``) currently in the modal table.
+        :type current_rows: int
+        :return: True if the table got more rows after the click, False otherwise.
+        :rtype: bool
+
+        Usage:
+
+        >>> # Called internally
+        >>> rows = len(self.get_container_elements('tbody > tr'))
+        >>> has_more = self._load_more_lookup_results(rows)
+        """
+        button_selector = 'po-button[data-thf-element="grid-show-more-button"]'
+        step = 0.5
+
+        po_button = self.get_container_elements(button_selector, select_all=False)
+        if not po_button:
+            logger().debug("Show more button not found in the lookup modal.")
+            return False
+
+        inner_button = po_button.find('button')
+        if not inner_button:
+            logger().debug("Show more button has no inner button.")
+            return False
+
+        if inner_button.has_attr('disabled'):
+            logger().debug("Show more button is disabled in the lookup modal.")
+            return False
+
+        logger().info(f"Loading more results. Rows: {current_rows}")
+
+        endtime = time.time() + self.config.time_out
+        self.poui_click(inner_button)
+        self._po_loading(timeout_appear=2)
+
+        wait_end = time.time() + max(0, min(5, endtime - time.time()))
+        while True:
+            rows = self.get_container_elements('tbody > tr') or []
+            if len(rows) > current_rows:
+                return True
+            if time.time() >= wait_end:
+                return False
+            time.sleep(step)
+
+
+    def _find_lookup_row(self, criteria: Dict[str, str], field: str = ''):
+        """
+        [Internal]
+
+        Finds, in the lookup advanced search modal, the first row that matches all column/value pairs.
+
+        The table is read without waiting for it (no ``wait_element``), so each page costs no extra timeout.
+        The columns of ``criteria`` are validated against the table header (case-insensitive, ignoring
+        leading and trailing spaces). When no row matches, the "show more" button is used to load the next
+        page and the search is repeated, until the row is found, there are no more results or
+        ``config.time_out`` ends. When the table has no rows right after the search, it waits up to
+        ``min(5, remaining time)`` seconds, in steps of 0.5 second, before treating it as empty.
+
+        :param criteria: Column name and value pairs, all of them already ``str``.
+        :type criteria: dict
+        :param field: Field label, used in log messages. - **Default:** '' (empty string)
+        :type field: str
+        :return: Table element and index of the first matching row in ``tbody > tr``,
+                 or None if ``log_error`` was called.
+        :rtype: tuple(bs4.element.Tag, int)
+
+        Usage:
+
+        >>> # Called internally
+        >>> table, index = self._find_lookup_row({'Code': 'A001', 'Item': '0003'}, 'Asset')
+        """
+        term = "[class='po-table'], po-table, kendo-grid"
+        step = 0.5
+        columns = list(criteria.keys())
+        values = list(criteria.values())
+
+        endtime = time.time() + self.config.time_out
+        table = self.get_container_elements(term, select_all=False, filter_displayeds=True)
+
+        wait_end = time.time() + max(0, min(5, endtime - time.time()))
+        while (not table or not table.select('tbody tr')) and time.time() < wait_end:
+            time.sleep(step)
+            table = self.get_container_elements(term, select_all=False, filter_displayeds=True)
+
+        while table:
+            headers = self.get_headers_from_grids(table)
+            found_columns = list(headers[0].keys()) if headers else []
+            missing = [x for x in columns if x.strip().lower() not in found_columns]
+            if missing:
+                self.log_error(f"Columns {missing} not found in the lookup table of '{field}'. "
+                               f"Columns found: {found_columns}")
+                return
+
+            row_count = len(table.select('tbody tr'))
+            indexes = self._find_row_by_content(table, columns, values)
+            if indexes:
+                logger().info(f"Lookup row selected in '{field}' with {criteria}. Row index: {indexes[0]}")
+                return table, indexes[0]
+
+            if time.time() >= endtime or not self._load_more_lookup_results(row_count):
+                break
+
+            table = self.get_container_elements(term, select_all=False, filter_displayeds=True)
+
+        self.log_error(f"Lookup row not found in '{field}' with: {criteria}.")
+        return
+
+
+    def _select_lookup_advanced_row(self, criteria: Dict[str, str], field: str = '') -> None:
+        """
+        [Internal]
+
+        With the lookup advanced search modal open, filters by the first column/value pair of
+        ``criteria``, finds the row that matches all pairs, selects its radio and clicks the select button.
+
+        :param criteria: Column name and value pairs, all of them already ``str``. The first pair
+                         is used in the search filter and all pairs are used to choose the row.
+        :type criteria: dict
+        :param field: Field label, used in log messages. - **Default:** '' (empty string)
+        :type field: str
+        :return: None
+        :rtype: None
+
+        Usage:
+
+        >>> # Called internally
+        >>> self._select_lookup_advanced_row({'Code': 'A001', 'Item': '0003'}, 'Asset')
+        """
+        first_column, first_value = next(iter(criteria.items()))
+
+        self._select_lookup_search_column(first_column, field)
+
+        self.input_value(self.language.search2, first_value, position=1, exec_enter_tab=False)
+        self.click_icon(label='', class_name='an an-magnifying-glass po-fonts-icon ng-star-inserted', position=1)
+        self._po_loading()
+
+        result = self._find_lookup_row(criteria, field)
+        if not result:
+            return
+        table, index = result
+
+        rows = table.select('tbody > tr')
+        radio = rows[index].select_one('po-radio, input[type="radio"]') if index < len(rows) else None
+        if not radio:
+            self.log_error("Couldn't find radio button in the lookup table row.")
+            return
+
+        self.toggle_radio(radio, True)
+        self.click_button(self.language.select)
+
+
     def _fill_lookup_input(self, input_element, value: str, field: str = '') -> None:
         """
         [Internal]
@@ -6620,24 +7328,214 @@ class PouiInternal(Base):
         :type input_element: bs4.element.Tag
         :param value: Value to search and select in the lookup.
         :type value: str
+        :param field: Field label, used in log messages. - **Default:** '' (empty string)
+        :type field: str
+        :return: None
+
+        The whole process (erase -> fill -> wait loading -> select item) is retried until
+        ``config.time_out``, in three stages. Each stage has ``time_out / 3`` and always runs
+        at least one attempt, changing how the field is erased and typed:
+
+        1. ``default``: sends the value at once; from the second attempt on, erases with CTRL+A and BACKSPACE.
+        2. ``backspace_per_char``: erases with one BACKSPACE per character and ``clear()``, then sends the value.
+        3. ``slow_typing``: erases like stage 2 and types one character at a time.
+
+        The loop ends early when the suggestion list shows the "no results found" row.
+        The inner steps run without ``log_error`` so a single failure doesn't end the test.
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> self._fill_lookup_input(input_element, '000001', 'Code')
+        """
+        loading_appear_timeout = 5
+        list_timeout = 10
+        min_attempt_time = loading_appear_timeout + list_timeout + 1
+        typing_interval = 0.1
+        stages = ('default', 'backspace_per_char', 'slow_typing')
+
+        total_timeout = self.config.time_out
+        endtime = time.time() + total_timeout
+        stage_budget = total_timeout / len(stages)
+        attempt = 0
+        filled = False
+        success = False
+        no_results = False
+
+        for stage_number, stage in enumerate(stages, start=1):
+            stage_end = min(time.time() + stage_budget, endtime)
+            stage_attempt = 0
+
+            # The first attempt of each stage always runs, so every strategy is tried at least once.
+            while not (success or no_results) and (stage_attempt == 0 or time.time() < stage_end):
+                attempt += 1
+                stage_attempt += 1
+                attempt_end = stage_end if stage_attempt > 1 else max(stage_end, time.time() + min_attempt_time)
+                logger().info(f"Filling lookup '{field}' with '{value}'. Attempt {attempt} "
+                              f"(stage {stage_number}/{len(stages)}: {stage}).")
+
+                if stage == 'default':
+                    if attempt > 1:
+                        self._erase_input_with_backspace(input_element)
+                else:
+                    self._erase_input_per_character(input_element)
+
+                fill_timeout = max(attempt_end - time.time() - loading_appear_timeout - list_timeout, 1)
+                filled = self._fill_input(input_element, value, field, timeout=fill_timeout, check_error=False,
+                                          typing_interval=typing_interval if stage == 'slow_typing' else 0)
+                if not filled:
+                    logger().debug(f"Lookup '{field}' couldn't be filled on attempt {attempt}.")
+                    continue
+
+                self._po_loading(timeout_appear=min(loading_appear_timeout, max(attempt_end - time.time(), 1)))
+
+                item_timeout = min(list_timeout, max(attempt_end - time.time(), 1))
+                success = self._click_lookup_item(value, timeout=item_timeout, check_error=False)
+                if not success:
+                    logger().debug(f"Lookup item '{value}' not selected on attempt {attempt}.")
+                    no_results = self._lookup_has_no_results()
+                    if no_results:
+                        logger().info(f"Lookup '{field}' shows no results for '{value}'. Stopping attempts.")
+
+            if success or no_results:
+                break
+
+        if not success:
+            if not filled:
+                self.log_error(f"Couldn't set filter field '{field}' with value '{value}'.")
+            else:
+                self.log_error(f"Lookup item '{value}' not found in suggestion list.")
+
+    def _erase_input_with_backspace(self, input_element) -> None:
+        """
+        [Internal]
+
+        Erases the content of an input by selecting everything (CTRL+A) and pressing BACKSPACE once.
+        Used before refilling a field, so the field emits the same events as a user deleting the text.
+
+        :param input_element: BeautifulSoup input element.
+        :type input_element: bs4.element.Tag
         :return: None
         """
-        self._fill_input(input_element, value, field)
-        self._po_loading()
-        self._click_lookup_item(value)
+        try:
+            self.switch_to_iframe()
+            input_field_element = lambda: self.soup_to_selenium(input_element)
 
-    def _click_lookup_item(self, value):
-        thf_item_list = self._get_lookup_list_item(value=value.strip().lower())
+            self.scroll_to_element(input_field_element())
+            self.set_element_focus(input_field_element())
+            self.click(input_field_element())
+
+            ActionChains(self.driver).key_down(Keys.CONTROL).send_keys('a').key_up(Keys.CONTROL).send_keys(Keys.BACKSPACE).perform()
+        except Exception as e:
+            logger().debug(f"Error erasing input with backspace: {e}")
+
+    def _erase_input_per_character(self, input_element, key_interval: float = 0.05) -> None:
+        """
+        [Internal]
+
+        Erases the content of an input pressing BACKSPACE once per character, then makes sure it is empty
+        with ``clear()`` and waits for the component to react to the empty value.
+        Used when erasing everything at once doesn't make the component refresh its search.
+
+        :param input_element: BeautifulSoup input element.
+        :type input_element: bs4.element.Tag
+        :param key_interval: Seconds between each BACKSPACE. - **Default:** 0.05
+        :type key_interval: float
+        :return: None
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> self._erase_input_per_character(input_element)
+        """
+        try:
+            self.switch_to_iframe()
+            input_field_element = lambda: self.soup_to_selenium(input_element)
+
+            self.scroll_to_element(input_field_element())
+            self.set_element_focus(input_field_element())
+            self.click(input_field_element())
+
+            current_value = self.get_web_value(input_field_element()) or ''
+            logger().debug(f"Erasing {len(current_value)} character(s) with backspace.")
+
+            input_field_element().send_keys(Keys.END)
+            for _ in range(len(current_value)):
+                input_field_element().send_keys(Keys.BACKSPACE)
+                time.sleep(key_interval)
+
+            if self.get_web_value(input_field_element()):
+                input_field_element().clear()
+        except Exception as e:
+            logger().debug(f"Error erasing input per character: {e}")
+
+        # Gives the component time to process the empty value before the next fill.
+        self._po_loading(timeout_appear=1)
+
+    def _lookup_has_no_results(self, recheck_delay: float = 1) -> bool:
+        """
+        [Internal]
+
+        Checks if the displayed lookup suggestion list shows the "no results found" row.
+        The row is found by its CSS class, so it works in any screen language.
+        The check is repeated after ``recheck_delay`` to avoid a message left by a previous search.
+
+        :param recheck_delay: Seconds to wait before confirming the message. - **Default:** 1
+        :type recheck_delay: float
+        :return: True if the "no results found" row is displayed in both checks, otherwise False.
+        :rtype: bool
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> if self._lookup_has_no_results():
+        >>>     self.log_error("Lookup item not found.")
+        """
+        selector = 'thf-lookup-list .thf-lookup-item-list__action_notfound'
+
+        def is_shown():
+            try:
+                return bool(self.get_container_elements(selector, select_all=False, filter_displayeds=True))
+            except Exception as e:
+                logger().debug(f"Error checking lookup 'no results' row: {e}")
+                return False
+
+        if not is_shown():
+            return False
+
+        time.sleep(recheck_delay)
+        return is_shown()
+
+    def _click_lookup_item(self, value, timeout: int = 10, check_error: bool = True) -> bool:
+        """
+        [Internal]
+
+        Clicks on the lookup list item that matches the value.
+
+        :param value: Text to search in the suggestion list.
+        :type value: str
+        :param timeout: Seconds to wait for the suggestion list. - **Default:** 10
+        :type timeout: int
+        :param check_error: If True, calls log_error when the item isn't found. - **Default:** True
+        :type check_error: bool
+        :return: True if the item was found and clicked, otherwise False.
+        :rtype: bool
+        """
+        thf_item_list = self._get_lookup_list_item(value=value.strip().lower(), timeout=timeout)
 
         if thf_item_list:
             item_div = thf_item_list.find_next('div')
-            self.click(self.soup_to_selenium(item_div))
+            return bool(self.click(self.soup_to_selenium(item_div)))
             # ActionChains(self.driver).key_down(Keys.TAB).perform()
-        else:
+
+        if check_error:
             self.log_error(f"Lookup item '{value}' not found in suggestion list.")
 
+        return False
 
-    def _fill_input(self, input_element, value: str, field: str = '') -> None:
+
+    def _fill_input(self, input_element, value: str, field: str = '', timeout=None, check_error: bool = True,
+                    typing_interval: float = 0) -> bool:
         """
         [Internal]
 
@@ -6647,11 +7545,25 @@ class PouiInternal(Base):
         :type input_element: bs4.element.Tag
         :param value: Value to type into the input.
         :type value: str
-        :return: None
+        :param timeout: Seconds to keep trying. If None, uses config.time_out. - **Default:** None
+        :type timeout: float
+        :param check_error: If True, calls log_error when the field can't be filled. - **Default:** True
+        :type check_error: bool
+        :param typing_interval: Seconds between each typed character. If 0, the value is sent at once. - **Default:** 0
+        :type typing_interval: float
+        :return: True if the field holds the value, otherwise False.
+        :rtype: bool
+
+        Usage:
+
+        >>> # Calling the method:
+        >>> self._fill_input(input_element, '000001', 'Code')
+        >>> # Typing one character at a time:
+        >>> self._fill_input(input_element, '000001', 'Code', typing_interval=0.1)
         """
         success = False
 
-        endtime = time.time() + self.config.time_out
+        endtime = time.time() + (self.config.time_out if timeout is None else timeout)
         while time.time() < endtime and not success:
             try:
                 self.switch_to_iframe()
@@ -6668,7 +7580,13 @@ class PouiInternal(Base):
                     logger().debug(f"clear() failed, falling back to select-all + delete: {clear_error}")
                     ActionChains(self.driver).key_down(Keys.CONTROL).send_keys('a').key_up(Keys.CONTROL).send_keys(Keys.DELETE).perform()
 
-                input_field_element().send_keys(value)
+                if typing_interval > 0:
+                    # Typing like a user makes components that react to each key refresh their search.
+                    for char in value:
+                        input_field_element().send_keys(char)
+                        time.sleep(typing_interval)
+                else:
+                    input_field_element().send_keys(value)
                 ActionChains(self.driver).key_down(Keys.ENTER).perform()
                 ActionChains(self.driver).key_down(Keys.TAB).perform()
 
@@ -6677,7 +7595,7 @@ class PouiInternal(Base):
                 logger().debug(f"Error filling input field: {e}")
                 success = False
 
-        if not success:
+        if not success and check_error:
             self.log_error(f"Couldn't set filter field '{field}' with value '{value}'.")
 
         return success
@@ -6914,7 +7832,7 @@ class PouiInternal(Base):
             logger().debug(f"_scroll_field_into_view: couldn't scroll element into view - {str(e)}")
 
 
-    def _get_lookup_list_item(self, value: str):
+    def _get_lookup_list_item(self, value: str, timeout: int = 10):
         """
         [Internal]
 
@@ -6922,6 +7840,8 @@ class PouiInternal(Base):
 
         :param value: The text value to search for in the list items.
         :type value: str
+        :param timeout: Seconds to wait for the thf-lookup-list. - **Default:** 10
+        :type timeout: int
         :return: The matching BeautifulSoup <li> element or None if not found.
         :rtype: bs4.element.Tag or None
         """
@@ -6929,7 +7849,7 @@ class PouiInternal(Base):
         term = 'thf-lookup-list'
 
         self.wait_element_timeout(term=term, scrap_type=enum.ScrapType.CSS_SELECTOR,
-                                  timeout=10, twebview=True)
+                                  timeout=timeout, twebview=True)
 
         lookup_list = self.get_container_elements(term, select_all=False, filter_displayeds=True)
 
@@ -7220,50 +8140,46 @@ class PouiInternal(Base):
 
         return max(words, key=len)
 
-    def click_look_up_thf(self, label: str, search_value: str, search_column: str = '', position: int = 1) -> None:
+    def click_look_up_thf(self, label: str, search_value: Union[str, Dict[str, str]], search_column: str = '', position: int = 1) -> None:
         """
         [Internal]
-        
-        Interacts with THF (Totvs Lookup Field) advanced lookup to select a value.
-        
+
+        Interacts with THF (Totvs Lookup Field) to select a value.
+
+        A ``str`` without ``search_column`` fills the field and selects the first item of the suggestion list.
+        A ``dict`` (column -> value) selects the row through the advanced search, filtering by every pair.
+        A ``str`` with ``search_column`` is the same as a ``dict`` with a single pair.
+
         :param label: The label/name of the lookup field to interact with
         :type label: str
-        :param search_value: The value to search for in the advanced search
-        :type search_value: str
-        :param search_column: Optional column name to filter the search. If empty, no column filter is applied. - **Default:** '' (empty string)
+        :param search_value: The value to search for. ``str`` or ``dict`` mapping column names to values.
+        :type search_value: str or dict
+        :param search_column: Column name used to filter the advanced search when ``search_value`` is a ``str``.
+            It is ignored when ``search_value`` is a ``dict``. - **Default:** '' (empty string)
         :type search_column: str
         :param position: Position of the field element if multiple fields with same label exist. - **Default:** 1
         :type position: int
-        
+
         :return: None
         :rtype: None
+
+        Usage:
+
+        >>> # Fills the field and selects the first item of the list
+        >>> poui_internal.click_look_up_thf('Customer', '000001')
+        >>> # Advanced search filtered by one column
+        >>> poui_internal.click_look_up_thf('Customer', '000001', search_column='code')
+        >>> # Same as the previous call
+        >>> poui_internal.click_look_up_thf('Customer', {'code': '000001'})
+        >>> # Advanced search filtered by several columns
+        >>> poui_internal.click_look_up_thf('Customer', {'code': '000001', 'name': 'abc'})
         """
 
         logger().info(f"Clicking on LookUp: {label}")
 
         try:
-            # Click on input
             input_field = self.return_input_element(label, position, term=self.elements_terms.get('input'))
-            self._click_input(input_field)
-            
-            self._click_lookup_item(self.language.perform_advanced_search)
-            self._po_loading()
-
-            # select column to filter
-            if search_column:
-                self._click_dropdown(subitems=search_column)
-
-            # fill input
-            self.input_value(self.language.search2, search_value, position=1, exec_enter_tab=False)
-
-            # click on search icon
-            self.click_icon(label='', class_name='an an-magnifying-glass po-fonts-icon ng-star-inserted', position=1)
-
-            # select first row
-            self.ClickTable(columns=search_column or None, values=search_value, radio_input=True)
-
-            # click on select button
-            self.click_button(self.language.select)
+            self._set_lookup_field(input_field, search_value, label, search_column)
         except Exception as e:
             self.log_error(f"Failed to interact with THF lookup field '{label}': {str(e)}")
 

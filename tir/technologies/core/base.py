@@ -32,6 +32,7 @@ from selenium.common.exceptions import StaleElementReferenceException
 from selenium.common.exceptions import TimeoutException
 from selenium.common.exceptions import WebDriverException
 from selenium.common.exceptions import ElementClickInterceptedException
+from selenium.common.exceptions import NoSuchElementException
 from datetime import datetime
 from tir.technologies.core.logging_config import logger
 from tir.version import __version__
@@ -66,6 +67,7 @@ class Base(unittest.TestCase):
 
     _shared_driver = None
     _shared_wait = None
+    _shared_restart_counter = 0
     errors = []
     
     @property
@@ -87,6 +89,16 @@ class Base(unittest.TestCase):
     def wait(self, value):
         """Property to update the shared wait for all instances"""
         Base._shared_wait = value
+    
+    @property
+    def restart_counter(self):
+        """Property to always get the current shared restart counter"""
+        return Base._shared_restart_counter
+    
+    @restart_counter.setter
+    def restart_counter(self, value):
+        """Property to update the shared restart counter for all instances"""
+        Base._shared_restart_counter = value
     
     def __init__(self, config_path="", autostart=True):
         """
@@ -607,9 +619,9 @@ class Base(unittest.TestCase):
     def filter_active_iframe(self, iframes):
         '''
 
-        :param iframes:
-        :type List
-        :return:
+        :param iframes: List of iframe elements to be filtered.
+        :type iframes: list
+        :return: The displayed iframe with the highest z-index.
         '''
         iframes_displayed = []
 
@@ -1031,6 +1043,7 @@ class Base(unittest.TestCase):
         :type element: Selenium object
         :param arg: Text or Keys to be sent to the element
         :type arg: str or selenium.webdriver.common.keys
+
         Usage:
 
         >>> #Defining the element:
@@ -1090,7 +1103,11 @@ class Base(unittest.TestCase):
         try:
             if twebview:
                 self.switch_to_iframe()
-            
+
+            if element is None:
+                logger().debug("********Element is None set_element_focus*********")
+                return
+
             self.driver.execute_script("window.focus(); arguments[0].focus();", element)
         except StaleElementReferenceException:
             logger().exception("********Element Stale set_element_focus*********")
@@ -1288,6 +1305,27 @@ class Base(unittest.TestCase):
             normalized_config = self.normalize_config_name(config_name)
             setattr(self.config, normalized_config, value)
 
+    def get_browser_accept_languages(self, language):
+        """
+        Maps the config.json ``Language`` value to the browser's
+        ``intl.accept_languages`` preference string.
+
+        :param language: Language code from the config (e.g. "pt-br", "es-es", "en-us").
+        :type language: str
+        :return: The accept-languages string (e.g. "pt-BR, pt"). Falls back to
+            Brazilian Portuguese when the language is empty or unknown, matching
+            the LanguagePack default.
+        :rtype: str
+        """
+        language_map = {
+            "pt-br": "pt-BR, pt",
+            "es-es": "es-ES, es",
+            "en-us": "en-US, en",
+            "ru-ru": "ru-RU, ru",
+        }
+        key = language.lower().strip() if language else ""
+        return language_map.get(key, "pt-BR, pt")
+
     def Start(self):
         """
         Opens the browser maximized and goes to defined URL.
@@ -1318,19 +1356,37 @@ class Base(unittest.TestCase):
             log_path = os.devnull
 
             firefox_options = FirefoxOpt()
+            if self.config.language:
+                accept_languages = self.get_browser_accept_languages(self.config.language)
+                firefox_options.set_preference("intl.accept_languages", accept_languages)
+                logger().info(f"Firefox language set to '{accept_languages}' (config Language: '{self.config.language}')")
             if self.config.headless:
                 firefox_options.add_argument('-headless')
+            if self.config.ignore_certificate_errors:
+                try:
+                    firefox_options.set_capability("acceptInsecureCerts", True)
+                    firefox_options.set_preference("webdriver_accept_untrusted_certs", True)
+                except Exception:
+                    pass
             service = FirefoxService(executable_path=driver_path, log_path=log_path)
             self.driver = webdriver.Firefox(options=firefox_options, service=service)
             self.driver.set_page_load_timeout(120)
         elif self.config.browser.lower() == "chrome":
             chrome_options = ChromeOpt()
             driver_path = None
+            if self.config.language:
+                accept_languages = self.get_browser_accept_languages(self.config.language)
+                short_locale = accept_languages.split(",")[0].strip()
+                chrome_options.add_argument(f'--lang={short_locale}')
+                chrome_options.add_experimental_option("prefs", {"intl.accept_languages": accept_languages})
+                logger().info(f"Chrome language set to '{accept_languages}' (config Language: '{self.config.language}')")
             if self.config.headless:
                 chrome_options.add_argument('--headless=new')
             chrome_options.add_argument('--log-level=3')
             if self.config.headless:
                 chrome_options.add_argument('force-device-scale-factor=0.77')
+            if self.config.ignore_certificate_errors:
+                chrome_options.add_argument('--ignore-certificate-errors')
 
             if self.config.chromedriver_auto_install:
 
@@ -1368,6 +1424,8 @@ class Base(unittest.TestCase):
             chrome_options.add_argument(f'--url="{self.config.url}"')
             chrome_options.add_argument(f'--program="{self.config.start_program}"')
             chrome_options.add_argument('--quiet')
+            if self.config.ignore_certificate_errors:
+                chrome_options.add_argument('--ignore-certificate-errors')
             chrome_options.binary_location = self.config.electron_binary_path
             self.driver = webdriver.Chrome(options=chrome_options, executable_path=driver_path)
 
@@ -1651,23 +1709,46 @@ class Base(unittest.TestCase):
         self.click(element, right_click=right_click)
 
     def find_by_locator(self, locator, selector, shadow_root):
+        """
+        [Internal]
 
+        Finds an element by locator. If the element is not found, finishes the test case with log_error.
+
+        :param locator: Selenium locator (By.ID, By.CSS_SELECTOR, By.XPATH...).
+        :param selector: Selector string used with the locator.
+        :param shadow_root: Whether the element should be searched inside shadow root (Webapp) or not (Poui).
+        :return: The Selenium element.
+        """
         element = None
+        wait_succeeded = True
 
-        self.wait.until(EC.element_to_be_clickable((locator, selector)))
+        try:
+            self.wait.until(EC.element_to_be_clickable((locator, selector)))
+        except TimeoutException:
+            logger().debug(f"Element '{selector}' ({locator}) was not clickable within the wait time")
+            wait_succeeded = False
 
-        endtime = time.time() + self.config.time_out
-        while time.time() < endtime and not element:
-            logger().info(f"Looking for element: '{selector}'")
+        if wait_succeeded:
+            use_shadow_root = self.webapp_shadowroot(shadow_root=shadow_root)
 
-            if self.webapp_shadowroot(shadow_root=shadow_root):
-                element = next(iter(
-                    self.find_shadow_element('input, select, button', self.driver.find_element(locator, selector))))
-            else:
-                element = self.driver.find_element(locator, selector)
+            endtime = time.time() + self.config.time_out
+            while time.time() < endtime and not element:
+                logger().info(f"Looking for element: '{selector}'")
+                try:
+                    found = self.driver.find_element(locator, selector)
+                    if use_shadow_root:
+                        shadow_elements = self.find_shadow_element('input, select, button', found)
+                        element = next(iter(shadow_elements), None) if shadow_elements else None
+                    else:
+                        element = found
+                except (NoSuchElementException, StaleElementReferenceException):
+                    element = None
+
+                if not element:
+                    time.sleep(0.5)
 
         if not element:
-            self.log_error(f"Element {element} doesn't found")
+            self.log_error(f"Element '{selector}' ({locator}) doesn't found!")
 
         return element
 
