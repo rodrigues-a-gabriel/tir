@@ -580,6 +580,15 @@ class WebappInternal(Base):
             element_value = self.read_select_element_value(element)
             if element_value == user_value.strip():
                 break
+
+            # The combobox autocompletes what is typed with the first option that starts with
+            # it: with "env_clone", "env" and "env3", typing "env" leaves "env_clone". When the
+            # value is one of the options, it is chosen in the list instead.
+            if self.select_combobox_option(element, user_value):
+                element_value = self.read_select_element_value(element)
+                if element_value == user_value.strip():
+                    break
+
             self.clear_select_element(element)
 
             self.set_element_focus(element())
@@ -615,6 +624,39 @@ class WebappInternal(Base):
             inner = self.execute_js_selector('input', element())
             return self.get_web_value(next(iter(inner))).strip() if inner else ''
         return (self.get_web_value(element()) or '').strip()
+
+    def select_combobox_option(self, element, user_value):
+        """
+        [Internal]
+
+        Chooses the option equal to the value in the list of a field of the program selection
+        screen (wa-combobox with shadow root), through the ``selectedIndex`` of the component.
+
+        :param element: Function that returns the selenium element of the field.
+        :type element: function object
+        :param user_value: The value to be chosen.
+        :type user_value: str
+        :return: True if the value is one of the options and it was chosen.
+        :rtype: bool
+        """
+
+        if not self.webapp_shadowroot():
+            return False
+        try:
+            host = element()
+            options = self.driver.execute_script(
+                "const select = arguments[0].shadowRoot && arguments[0].shadowRoot.querySelector('select');"
+                "if (!select) return [];"
+                "return [...select.options].filter(o => !o.hidden).map(o => o.value.trim());",
+                host) or []
+            if user_value.strip() not in options:
+                return False
+            self.driver.execute_script("arguments[0].selectedIndex = arguments[1];",
+                                       host, options.index(user_value.strip()))
+            return True
+        except Exception as err:
+            logger().debug(f'select_combobox_option exception: {err}')
+            return False
 
     def clear_select_element(self, element):
         """
