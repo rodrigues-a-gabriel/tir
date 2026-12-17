@@ -573,6 +573,15 @@ class WebappInternal(Base):
 
             element = lambda: self.soup_to_selenium(soup_element)
 
+            # The webapp may open this screen with the field already filled (the default
+            # environment, e.g.). HOME + SHIFT+END sent to the shadow root host does not select
+            # the inner input, so typing appended to that value ("envenv") and every retry
+            # appended again until the timeout: "Couldn't fill '#selectEnv' element.".
+            element_value = self.read_select_element_value(element)
+            if element_value == user_value.strip():
+                break
+            self.clear_select_element(element)
+
             self.set_element_focus(element())
             self.click(element())
             self.try_send_keys(element, user_value, try_counter)
@@ -581,16 +590,56 @@ class WebappInternal(Base):
             if try_counter > 4:
                 try_counter = 0
 
-            if self.webapp_shadowroot():
-                element_value = self.get_web_value(next(iter(self.execute_js_selector('input', element())))).strip() if self.execute_js_selector('input', element()) else None
-            else:
-                element_value = self.get_web_value(element())
+            element_value = self.read_select_element_value(element)
 
-        if (element_value.strip() != user_value.strip()):
+        if ((element_value or '').strip() != user_value.strip()):
             self.restart_counter += 1
             message = f"Couldn't fill '{term}' element."
             self.log_error(message)
             raise ValueError(message)
+
+    def read_select_element_value(self, element):
+        """
+        [Internal]
+
+        Reads the value of a field of the program selection screen (the inner input, when the
+        webapp uses shadow root).
+
+        :param element: Function that returns the selenium element of the field.
+        :type element: function object
+        :return: The stripped value, or '' when the inner input is not found.
+        :rtype: str
+        """
+
+        if self.webapp_shadowroot():
+            inner = self.execute_js_selector('input', element())
+            return self.get_web_value(next(iter(inner))).strip() if inner else ''
+        return (self.get_web_value(element()) or '').strip()
+
+    def clear_select_element(self, element):
+        """
+        [Internal]
+
+        Empties a field of the program selection screen before typing, so the value is not
+        appended to the one already there. With shadow root, the inner input is emptied through
+        JavaScript and an ``input`` event is fired, so the component sees the change.
+
+        :param element: Function that returns the selenium element of the field.
+        :type element: function object
+        """
+
+        try:
+            if self.webapp_shadowroot():
+                inner = self.execute_js_selector('input', element())
+                if inner:
+                    self.driver.execute_script(
+                        "arguments[0].value = '';"
+                        "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));",
+                        next(iter(inner)))
+            else:
+                element().clear()
+        except Exception as err:
+            logger().debug(f'clear_select_element exception: {err}')
 
     # Messages (lowercase, part of the text) that Protheus shows instead of the login screen
     # when it can't enter the environment set on the start program screen.
