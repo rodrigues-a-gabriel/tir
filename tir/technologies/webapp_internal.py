@@ -636,7 +636,7 @@ class WebappInternal(Base):
         error_terms = [self.normalize_dialog_text(term) for term in self.ENVIRONMENT_ERROR_TERMS]
         dialog_term = "wa-dialog, wa-message-box, .tmodaldialog, .ui-dialog, [role=dialog]"
 
-        logger().info(f'Checking the environment entry (up to {timeout}s): environment errors {error_terms} and user function debug warning "{debug_text}" (Language "{language}") in the alert, in "{dialog_term}" and in the whole page')
+        logger().info(f"Checking that the environment opened without errors (waiting up to {timeout}s)")
 
         seen_dialogs = []
         endtime = time.time() + timeout
@@ -650,10 +650,13 @@ class WebappInternal(Base):
             debug_found = None
             soup = self.get_current_DOM()
             if soup:
-                dialogs = [self.dialog_text(dialog, lower=False)[:300] for dialog in soup.select(dialog_term)]
-                if dialogs != seen_dialogs:
-                    seen_dialogs = dialogs
-                    logger().info(f"Dialogs on screen: {dialogs if dialogs else 'none'}")
+                found_dialogs = soup.select(dialog_term)
+                dialogs = [self.dialog_text(dialog, lower=False) for dialog in found_dialogs]
+                messages = [m for m in (self.dialog_message(dialog) for dialog in found_dialogs) if m]
+                if messages != seen_dialogs:
+                    seen_dialogs = messages
+                    if messages:
+                        logger().info(f"Message on screen: {' | '.join(messages)}")
 
                 for dialog in dialogs:
                     if self.has_any_term(dialog, error_terms):
@@ -675,7 +678,7 @@ class WebappInternal(Base):
 
             time.sleep(1)
 
-        logger().info(f"No environment error nor user function debug warning found. Last dialogs on screen: {seen_dialogs if seen_dialogs else 'none'}")
+        logger().info("The environment opened without errors")
         return False
 
     def environment_entry_error(self, text):
@@ -780,6 +783,18 @@ class WebappInternal(Base):
             parts.extend(value for value in element.attrs.values() if isinstance(value, str))
         return self.normalize_dialog_text(" ".join(parts), lower=lower)
 
+    def dialog_message(self, dialog, limit=200):
+        """
+        [Internal]
+
+        Returns the text a person reads in a dialog (BeautifulSoup), for the log: the visible
+        text and the ``caption`` of the components, without ids, styles and other attributes.
+        """
+        parts = [dialog.get_text(" ")]
+        parts.extend(element.get("caption") for element in dialog.find_all(True) if isinstance(element.get("caption"), str))
+        text = self.normalize_dialog_text(" ".join(parts), lower=False)
+        return text if len(text) <= limit else text[:limit].rstrip() + "..."
+
     @staticmethod
     def normalize_dialog_text(text, lower=True):
         """
@@ -833,14 +848,20 @@ class WebappInternal(Base):
 
         if self.config.poui_login:
             self.twebview_context = True
+            login_term = ".po-page-login-info-field .po-input"
+        elif self.webapp_shadowroot():
+            login_term = "[name=cGetUser], [name=cUser]"
+        else:
+            login_term = "[name='cGetUser'] > input, [name=cUser]"
 
         # Wait for the login screen with decreasing timeouts, reloading after each miss.
         # A last short check after the final reload decides whether the screen is really missing.
         login_screen_found = False
         for login_timeout in (self.config.time_out, self.config.time_out / 2, self.config.time_out / 4):
-            if self.wait_user_screen(login_timeout):
+            if self.wait_login_screen(login_term, timeout=login_timeout, twebview=self.config.poui_login):
                 login_screen_found = True
                 break
+            logger().warning(self.language.messages.login_screen_restart)
             self.reload_user_screen()
 
         if not login_screen_found:
@@ -1024,6 +1045,64 @@ class WebappInternal(Base):
         if not self.config.skip_environment and not self.config.coverage:
             self.program_screen(self.config.initial_program, environment=server_environment, poui=self.config.poui_login)
 
+    def wait_login_screen(self, term, timeout, twebview=False, notice_seconds=60):
+        """
+        [Internal]
+
+        Waits for the login screen (the user input), logging (in the language of the
+        ``language`` pack) when the wait starts, every
+        ``notice_seconds`` while it lasts and how it ends. Without these messages a webapp that
+        never shows the login screen looks like a frozen test for minutes, until the browser is
+        restarted with no explanation.
+
+        When the login screen is not found, it also logs the dialogs on screen, if any.
+
+        :param term: CSS selector of the user input.
+        :type term: str
+        :param timeout: Seconds to wait.
+        :type timeout: float
+        :param twebview: Whether the login screen is the PO UI one. - **Default:** False
+        :type twebview: bool
+        :param notice_seconds: Seconds between the "still waiting" messages. - **Default:** 60
+        :type notice_seconds: float
+        :return: True if the login screen was found.
+        :rtype: bool
+
+        Usage:
+
+        >>> # Calling the method
+        >>> self.wait_login_screen("[name=cGetUser]", timeout=270)
+        """
+
+        messages = self.language.messages
+        logger().info(messages.login_screen_waiting.format(timeout=int(timeout)))
+
+        start = time.time()
+        endtime = start + timeout
+        while True:
+            remaining = endtime - time.time()
+            if remaining <= 0:
+                break
+            if self.wait_element_timeout(term=term, scrap_type=enum.ScrapType.CSS_SELECTOR,
+                                         timeout=min(notice_seconds, remaining), main_container='body',
+                                         twebview=twebview):
+                logger().info(messages.login_screen_found.format(elapsed=int(time.time() - start)))
+                return True
+            if time.time() < endtime:
+                logger().info(messages.login_screen_still_waiting.format(elapsed=int(time.time() - start), timeout=int(timeout)))
+
+        dialogs = []
+        try:
+            soup = self.get_current_DOM()
+            if soup:
+                dialog_term = "wa-dialog, wa-message-box, .tmodaldialog, .ui-dialog, [role=dialog]"
+                dialogs = [m for m in (self.dialog_message(dialog) for dialog in soup.select(dialog_term)) if m]
+        except Exception:
+            pass
+
+        logger().warning(messages.login_screen_not_found.format(
+            timeout=int(timeout), dialogs=" | ".join(dialogs) if dialogs else messages.login_screen_no_dialogs))
+        return False
 
     def close_ballon_last_login(self):
         """
@@ -3744,8 +3823,13 @@ class WebappInternal(Base):
         success = False
         try_counter = 0
         endtime = time.time() + self.config.time_out
+        # Typing attempts: a value the field rejects or changes (longer than the
+        # field, a trigger that rewrites it) never matches, and without a cap
+        # the field is retyped until the timeout
+        fill_attempts = 0
+        max_fill_attempts = getattr(self.config, "fill_attempts", 3)
 
-        while(time.time() < endtime and not success):
+        while(time.time() < endtime and not success and fill_attempts < max_fill_attempts):
 
             logger().info(f"Looking for element: {field}")
 
@@ -3826,6 +3910,7 @@ class WebappInternal(Base):
 
                 self.scroll_to_element(input_field())
 
+                fill_attempts += 1
                 try:
                     #Action for Combobox elements
                     if self.check_combobox(element):
@@ -3904,7 +3989,7 @@ class WebappInternal(Base):
                         success = current_value == main_value.replace(",", "").strip()
 
                     if not success:
-                        logger().info(f"Field {field} value '{current_value}' differs from '{main_value}' (max length: {interface_value_size})")
+                        logger().info(f"Field {field} value '{current_value}' differs from '{main_value}' (max length: {interface_value_size}) - attempt {fill_attempts}/{max_fill_attempts}")
                 except Exception as e:
                     error_message = (getattr(e, "msg", None) or str(e)).split("Stacktrace:")[0].strip()
                     logger().info(f"Error filling field {field}: {type(e).__name__}: {error_message}")
@@ -3914,7 +3999,8 @@ class WebappInternal(Base):
             self.log_error(self.create_message(['', field],enum.MessageType.DISABLED))
 
         if not success:
-            self.log_error(f"Could not input value {value} in field {field}")
+            self.log_error(f"Could not input value {value} in field {field}"
+                           + (f" after {fill_attempts} attempts" if fill_attempts >= max_fill_attempts else ""))
         else:
             self.wait_until_to( expected_condition = "element_to_be_clickable", element = main_element, locator = By.XPATH )
 
@@ -8320,7 +8406,10 @@ class WebappInternal(Base):
         initial_layers = current_layers()
 
         endtime = time.time() + self.config.time_out
-        while not cell_filled and time.time() < endtime:
+        # Same cap as input_value: a value the cell rejects is retyped until the timeout otherwise
+        fill_attempts = 0
+        max_fill_attempts = getattr(self.config, "fill_attempts", 3)
+        while not cell_filled and time.time() < endtime and fill_attempts < max_fill_attempts:
 
             if not selenium_column:
                 selenium_column, _ = self.get_grid_cell(column=column, grid_number=grid_number, row=row, field_to_label=field_to_label, position=column_position, duplicate_fields=duplicate_fields)
@@ -8329,6 +8418,7 @@ class WebappInternal(Base):
                 checkbox_grid = self._return_checkbox_grid(selenium_column)
 
             if selenium_column:
+                fill_attempts += 1
                 # Handle checkbox input elements when the value is a boolean
                 if isinstance(user_value, bool) and checkbox_grid:
                     click_success = self.performing_additional_click(checkbox_grid, grid_number)
@@ -8363,6 +8453,10 @@ class WebappInternal(Base):
                                     self.search_for_errors()
                             else:
                                 cell_filled = True
+
+        if not cell_filled:
+            logger().warning(f"Grid cell {column} (row {row}) not filled with '{user_value}' "
+                             f"after {fill_attempts} attempts")
 
     def _return_checkbox_grid(self, element: WebElement) -> WebElement | None:
         """

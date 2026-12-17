@@ -90,7 +90,7 @@ class EnvironmentErrorTests(unittest.TestCase):
             webapp.check_environment_entry()
         self.assertIn(STARTPATH_MESSAGE, str(error.exception))
         needles = webapp.find_text_in_page.call_args.args[0]
-        self.assertEqual(needles, ["startpath", "user function debug is active"])
+        self.assertEqual(needles, ["startpath", "user function"])
 
     def test_startpath_alert_fails_right_away(self):
         webapp = build_webapp(EMPTY)
@@ -153,11 +153,18 @@ class UserFunctionDebugWarningTests(unittest.TestCase):
         with fake_clock():
             self.assertFalse(webapp.check_environment_entry(timeout=4))
         messages = [call.args[0] for call in log.info.call_args_list]
-        self.assertIn("startpath", messages[0])
-        self.assertIn("user function debug is active", messages[0])
-        self.assertIn("Outro aviso", messages[1])
-        self.assertEqual(sum("Dialogs on screen" in m for m in messages), 2)
-        self.assertIn("No environment error nor user function debug warning found", messages[-1])
+        self.assertIn("Checking that the environment opened without errors", messages[0])
+        self.assertEqual(messages[1], "Message on screen: Outro aviso")
+        self.assertEqual(sum("Message on screen" in m for m in messages), 1)
+        self.assertEqual(messages[-1], "The environment opened without errors")
+
+    def test_logged_message_has_no_ids_or_styles(self):
+        dialog = BeautifulSoup(
+            "<wa-dialog id='COMP3000' style='z-index: 3000; --wa-dialog-font-size: 11px'>"
+            "<wa-text-view id='COMP3001' caption='Aviso do sistema'></wa-text-view></wa-dialog>",
+            "html.parser").select_one("wa-dialog")
+        webapp = build_webapp(EMPTY)
+        self.assertEqual(webapp.dialog_message(dialog), "Aviso do sistema")
 
     def test_text_comes_from_config_json_language(self):
         webapp = build_webapp(WARNING_EN, language="en-us")

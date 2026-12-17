@@ -190,6 +190,12 @@ class LanguagePack:
             "Open": "Open",
             "Warning": "Warning",
             "User Function Debug": "USER FUNCTION",
+            "Login Screen Waiting": "Waiting for the login screen (up to {timeout}s)",
+            "Login Screen Still Waiting": "Still waiting for the login screen ({elapsed}s of {timeout}s)",
+            "Login Screen Found": "Login screen found in {elapsed}s",
+            "Login Screen Not Found": "Login screen not found after {timeout}s: the webapp did not show the user/password screen. Dialogs on screen: {dialogs}",
+            "Login Screen No Dialogs": "none",
+            "Login Screen Restart": "Restarting the browser to try the login screen again",
             "News": "News",
             "Continue": "Continue",
             "Short Confirm": "Confirm",
@@ -306,6 +312,12 @@ class LanguagePack:
 			"Open": "Abrir",
             "Warning": "Atenção",
             "User Function Debug": "FUNÇÃO DO USUÁRIO",
+            "Login Screen Waiting": "Aguardando a tela de login (até {timeout}s)",
+            "Login Screen Still Waiting": "Ainda aguardando a tela de login ({elapsed}s de {timeout}s)",
+            "Login Screen Found": "Tela de login encontrada em {elapsed}s",
+            "Login Screen Not Found": "Tela de login não encontrada após {timeout}s: o webapp não mostrou a tela de usuário/senha. Diálogos na tela: {dialogs}",
+            "Login Screen No Dialogs": "nenhum",
+            "Login Screen Restart": "Reiniciando o navegador para tentar a tela de login de novo",
             "News": "Novidades do",
             "Continue": "Continuar",
             "Short Confirm": "Confirmar",
@@ -421,6 +433,12 @@ class LanguagePack:
 			"Open": "Abierto",
             "Warning": "Atención",
             "User Function Debug": "FUNCIÓN DEL USUARIO",
+            "Login Screen Waiting": "Esperando la pantalla de inicio de sesión (hasta {timeout}s)",
+            "Login Screen Still Waiting": "Todavía esperando la pantalla de inicio de sesión ({elapsed}s de {timeout}s)",
+            "Login Screen Found": "Pantalla de inicio de sesión encontrada en {elapsed}s",
+            "Login Screen Not Found": "Pantalla de inicio de sesión no encontrada después de {timeout}s: el webapp no mostró la pantalla de usuario/contraseña. Diálogos en pantalla: {dialogs}",
+            "Login Screen No Dialogs": "ninguno",
+            "Login Screen Restart": "Reiniciando el navegador para intentar la pantalla de inicio de sesión de nuevo",
             "News": "Noticias",
             "Continue": "Continuar",
             "Short Confirm": "Confirmar",
@@ -537,6 +555,12 @@ class LanguagePack:
             "AssertFalseMessage": "AssertFalse method used without a checkpoint, check the script.",
             "Warning": "Берегись",
             "User Function Debug": "USER FUNCTION",
+            "Login Screen Waiting": "Ожидание экрана входа (до {timeout} с)",
+            "Login Screen Still Waiting": "Всё ещё ожидание экрана входа ({elapsed} с из {timeout} с)",
+            "Login Screen Found": "Экран входа найден за {elapsed} с",
+            "Login Screen Not Found": "Экран входа не найден через {timeout} с: webapp не показал экран пользователя/пароля. Диалоги на экране: {dialogs}",
+            "Login Screen No Dialogs": "нет",
+            "Login Screen Restart": "Перезапуск браузера для повторной попытки экрана входа",
             "News": "Новости",
             "Continue": "Продолжить",
             "Short Confirm": "Подтв.",
@@ -605,3 +629,9 @@ class Messages():
         self.text_not_found = languagepack["Text Not Found"]
         self.user_not_authenticated = languagepack["User Not Authenticated"]
         self.help_not_found = languagepack["Help Not Found"]
+        self.login_screen_waiting = languagepack["Login Screen Waiting"]
+        self.login_screen_still_waiting = languagepack["Login Screen Still Waiting"]
+        self.login_screen_found = languagepack["Login Screen Found"]
+        self.login_screen_not_found = languagepack["Login Screen Not Found"]
+        self.login_screen_no_dialogs = languagepack["Login Screen No Dialogs"]
+        self.login_screen_restart = languagepack["Login Screen Restart"]
