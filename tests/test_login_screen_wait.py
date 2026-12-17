@@ -116,10 +116,13 @@ class WaitLoginScreenTests(unittest.TestCase):
         webapp.webapp_shadowroot = mock.Mock(return_value=True)
         webapp.wait_login_screen = mock.Mock(return_value=False)
         webapp.reload_user_screen = mock.Mock(side_effect=RuntimeError("stop here"))
+        # Login screen missing: the environment is checked (STARTPATH) before reloading
+        webapp.check_environment_entry = mock.Mock(return_value=False)
         with mock.patch.object(webapp_internal.browser_prompts, "check_browser_prompts"):
             with self.assertRaises(RuntimeError):
                 webapp.user_screen()
         webapp.wait_login_screen.assert_called_once_with("[name=cGetUser], [name=cUser]", timeout=90, twebview=False)
+        webapp.check_environment_entry.assert_called_once_with(timeout=webapp_internal.WebappInternal.ENVIRONMENT_CHECK_TIMEOUT)
         self.assertIn("Restarting the browser", self.messages("warning")[0])
 
 

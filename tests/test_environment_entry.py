@@ -186,5 +186,64 @@ class UserFunctionDebugWarningTests(unittest.TestCase):
             self.assertTrue(LanguagePack(language).user_function_debug)
 
 
+class LoginScreenTriggersEnvironmentCheckTests(unittest.TestCase):
+    """user_screen only looks for environment errors when the login screen does not show up."""
+
+    class Stop(Exception):
+        pass
+
+    def build(self, login_waits, environment=None):
+        webapp = WebappInternal.__new__(WebappInternal)
+        webapp.config = SimpleNamespace(time_out=30, poui_login=False, user="admin", password="1",
+                                        user_cfg="", password_cfg="", smart_test=False)
+        webapp.language = LanguagePack("pt-br")
+        webapp.driver = None
+        webapp.restart_counter = 0
+        webapp.webapp_shadowroot = mock.Mock(return_value=True)
+        webapp.wait_login_screen = mock.Mock(side_effect=login_waits)
+        webapp.wait_user_screen = mock.Mock(return_value=False)
+        webapp.reload_user_screen = mock.Mock()
+        webapp.check_environment_entry = mock.Mock(side_effect=environment or (lambda **_: False))
+        webapp.log_error = mock.Mock()
+        # Login found: stops right after, before typing the user.
+        webapp.set_multilanguage = mock.Mock(side_effect=self.Stop)
+        return webapp
+
+    def run_user_screen(self, webapp):
+        with mock.patch.object(webapp_internal, "logger", mock.Mock()), \
+                mock.patch.object(webapp_internal.browser_prompts, "check_browser_prompts"):
+            webapp.user_screen()
+
+    def test_login_found_only_takes_a_quick_look_for_the_debug_warning(self):
+        webapp = self.build([True])
+        with self.assertRaises(self.Stop):
+            self.run_user_screen(webapp)
+        webapp.check_environment_entry.assert_called_once_with(timeout=1)
+        webapp.reload_user_screen.assert_not_called()
+
+    def test_login_missing_checks_the_environment_before_reloading(self):
+        webapp = self.build([False, True])
+        with self.assertRaises(self.Stop):
+            self.run_user_screen(webapp)
+        self.assertEqual(webapp.check_environment_entry.call_args_list[0],
+                         mock.call(timeout=WebappInternal.ENVIRONMENT_CHECK_TIMEOUT))
+        webapp.reload_user_screen.assert_called_once()
+
+    def test_startpath_when_login_missing_fails_without_reloading(self):
+        def startpath(**_):
+            raise ValueError(f"Couldn't enter the environment: {STARTPATH_MESSAGE}")
+        webapp = self.build([False], environment=startpath)
+        with self.assertRaisesRegex(ValueError, "STARTPATH"):
+            self.run_user_screen(webapp)
+        webapp.reload_user_screen.assert_not_called()
+
+    def test_debug_warning_closed_when_login_missing_waits_again_without_reloading(self):
+        webapp = self.build([False, True], environment=lambda **_: True)
+        with self.assertRaises(self.Stop):
+            self.run_user_screen(webapp)
+        self.assertEqual(webapp.wait_login_screen.call_count, 2)
+        webapp.reload_user_screen.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

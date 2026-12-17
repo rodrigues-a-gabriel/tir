@@ -290,8 +290,8 @@ class WebappInternal(Base):
                     )
 
             if not self.config.sso_login:
-                self.check_environment_entry()
-
+                # Environment errors (STARTPATH) are only looked for when the login screen
+                # does not show up: see user_screen.
                 self.user_screen(True) if initial_program.lower() == "sigacfg" else self.user_screen()
 
                 endtime = time.time() + self.config.time_out
@@ -598,6 +598,10 @@ class WebappInternal(Base):
         "startpath",  # "Invalid setting. Verify STARTPATH variable in your environment option or verify if your file settings (.ini) is corrupted"
     )
 
+    # Seconds check_environment_entry looks for an environment error when the login screen
+    # did not show up.
+    ENVIRONMENT_CHECK_TIMEOUT = 10
+
     def check_environment_entry(self, timeout=60):
         """
         [Internal]
@@ -861,11 +865,21 @@ class WebappInternal(Base):
             if self.wait_login_screen(login_term, timeout=login_timeout, twebview=self.config.poui_login):
                 login_screen_found = True
                 break
+            # No login screen: an environment error (STARTPATH) fails right away with the
+            # Protheus message; the user function debug warning in front of it is closed.
+            if self.check_environment_entry(timeout=self.ENVIRONMENT_CHECK_TIMEOUT) and \
+                    self.wait_login_screen(login_term, timeout=login_timeout, twebview=self.config.poui_login):
+                login_screen_found = True
+                break
             logger().warning(self.language.messages.login_screen_restart)
             self.reload_user_screen()
 
         if not login_screen_found:
             login_screen_found = self.wait_user_screen(1)
+        else:
+            # The user function debug warning may cover a login screen that is already there:
+            # one look, without waiting, closes it before the user is typed.
+            self.check_environment_entry(timeout=1)
 
         if not login_screen_found:
             self.restart_counter += 1
@@ -1152,6 +1166,9 @@ class WebappInternal(Base):
 
         self.filling_environment(shadow_root=shadow_root, container=container)
 
+        if not change_env:
+            self.set_new_home_switch()
+
         if self.config.poui_login:
             buttons = self.filter_displayed_elements(
                 self.web_scrap(label, scrap_type=enum.ScrapType.MIXED, optional_term="button", main_container="body",
@@ -1220,6 +1237,77 @@ class WebappInternal(Base):
         else:
             self.driver.switch_to.default_content()
             self.config.poui_login = False
+
+    # Switch of the environment screen (PO UI login, 12.1.2610+) that opens Protheus in the
+    # New Home (house icon, next to the dark mode one).
+    NEW_HOME_SWITCH = ".session-new-home-switch [role=switch]"
+
+    def new_home_switch(self):
+        """
+        [Internal]
+
+        Returns the New Home switch of the environment screen (BeautifulSoup), or None when
+        the screen does not have it (login that is not PO UI, release before 12.1.2610).
+        """
+        if not self.config.poui_login:
+            return None
+        switches = self.web_scrap(term=self.NEW_HOME_SWITCH, scrap_type=enum.ScrapType.CSS_SELECTOR,
+                                  main_container='body', twebview=True)
+        return next(iter(switches), None) if switches else None
+
+    def is_new_home(self):
+        """
+        [Internal]
+
+        Whether the New Home switch of the environment screen is on (its ``aria-checked``).
+
+        :return: True if on, False if off, None if the screen does not have the switch.
+        :rtype: bool or None
+
+        Usage:
+
+        >>> # Calling the method
+        >>> self.is_new_home()
+        """
+        switch = self.new_home_switch()
+        if switch is None:
+            return None
+        return str(switch.get("aria-checked", "")).strip().lower() == "true"
+
+    def set_new_home_switch(self, timeout=10):
+        """
+        [Internal]
+
+        Puts the New Home switch of the environment screen in the state of the ``NewHome``
+        tag of config.json, before entering. Protheus remembers the last choice, so without
+        this a test with ``NewHome`` opens the old home (and TIR fails with "Home screen not
+        found") or the other way around. Nothing happens when the screen does not have it.
+
+        :param timeout: Seconds to wait for the switch to show the new state. - **Default:** 10
+        :type timeout: int
+        """
+        current = self.is_new_home()
+        if current is None:
+            logger().debug("New Home switch not found on the environment screen")
+            return
+
+        wanted = bool(self.config.new_home)
+        logger().info(f"New Home switch: {'on' if current else 'off'} (NewHome in config.json: {wanted})")
+        if current == wanted:
+            return
+
+        switch = self.new_home_switch()
+        element = self.soup_to_selenium(switch, twebview=True)
+        self.switch_to_iframe()
+        self.click(element)
+
+        endtime = time.time() + timeout
+        while time.time() < endtime:
+            if self.is_new_home() == wanted:
+                logger().info(f"New Home switch turned {'on' if wanted else 'off'}")
+                return
+            time.sleep(1)
+        logger().warning(f"New Home switch did not turn {'on' if wanted else 'off'} in {timeout}s")
 
     def filling_date(self, shadow_root=None, container=None):
         """
