@@ -77,7 +77,8 @@ class EnvironmentErrorTests(unittest.TestCase):
             webapp.check_environment_entry()
         self.assertIn("Couldn't enter the environment", str(error.exception))
         self.assertIn(STARTPATH_MESSAGE, str(error.exception))
-        webapp.log_error.assert_called_once_with(str(error.exception), restart_counter_param=3)
+        webapp.log_error.assert_called_once_with(str(error.exception))
+        self.assertEqual(webapp.restart_counter, 3)
         self.assertEqual(webapp.get_current_DOM.call_count, 2)
         webapp.SetButton.assert_not_called()
 

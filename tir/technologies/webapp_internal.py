@@ -9,6 +9,7 @@ import random
 import shutil
 import socket
 import inspect
+import unicodedata
 import pathlib
 import configparser
 import pandas as pd
@@ -294,18 +295,9 @@ class WebappInternal(Base):
                 # does not show up: see user_screen.
                 self.user_screen(True) if initial_program.lower() == "sigacfg" else self.user_screen()
 
-                endtime = time.time() + self.config.time_out
-                if not self.config.poui_login:
-                    if self.webapp_shadowroot():
-                        while (time.time() < endtime and (
-                        not self.element_exists(term=self.language.database, scrap_type=enum.ScrapType.MIXED,
-                                                main_container="body", optional_term='wa-text-view'))):
-                            self.update_password()
-                    else:
-                        while (time.time() < endtime and (
-                        not self.element_exists(term=self.language.database, scrap_type=enum.ScrapType.MIXED,
-                                                main_container=".twindow", optional_term=".tsay"))):
-                            self.update_password()
+                # Dialogs shown after Enter: the password change is filled, a login error
+                # (invalid password, blocked user...) fails right away with the Protheus message.
+                self.check_login_result()
 
             self.environment_screen()
 
@@ -786,7 +778,20 @@ class WebappInternal(Base):
         :raises ValueError: Always.
         """
         message = f"Couldn't enter the environment: {' '.join(str(text).split())}"
-        self.log_error(message, restart_counter_param=3)
+        self.fail_without_retry(message)
+
+    def fail_without_retry(self, message):
+        """
+        [Internal]
+
+        Logs the error and fails the test without restarting the browser to try again:
+        the restart counter goes to its limit, as for errors that a new attempt can't fix
+        (configuration, credentials).
+
+        :raises ValueError: Always.
+        """
+        self.restart_counter = 3
+        self.log_error(message)
         raise ValueError(message)
 
     def alert_text(self):
@@ -888,7 +893,7 @@ class WebappInternal(Base):
         parts = [dialog.get_text(" ")]
         parts.extend(element.get("caption") for element in dialog.find_all(True) if isinstance(element.get("caption"), str))
         text = self.normalize_dialog_text(" ".join(parts), lower=False)
-        return text if len(text) <= limit else text[:limit].rstrip() + "..."
+        return text if limit is None else self.shorten(text, limit)
 
     @staticmethod
     def normalize_dialog_text(text, lower=True):
@@ -899,6 +904,205 @@ class WebappInternal(Base):
         """
         text = " ".join(re.sub(r"<[^>]*>", " ", text or "").split())
         return text.lower() if lower else text
+
+    # Messages (normalized: lowercase, without accents, part of the text) that Protheus shows
+    # after Enter on the login screen when the user can't log in.
+    LOGIN_ERROR_TERMS = (
+        "invalid",          # "Usuário/Senha inválido", "Invalid user or password", "Contraseña inválida"
+        "incorret",         # "Senha incorreta", "Contraseña incorrecta"
+        "incorrect",        # "Incorrect password"
+        "nao autenticad",   # "Usuário não autenticado" (login PO UI)
+        "no autenticad",    # "Usuario no autenticado"
+        "not authenticated",
+        "unauthenticated",
+        "bloquead",         # "Usuário bloqueado", "Usuario bloqueado"
+        "blocked",          # "User blocked"
+        "nao autorizad",    # "Acesso não autorizado"
+        "no autorizad",     # "Acceso no autorizado"
+        "not authorized",
+        "acesso negado",
+        "acceso denegado",
+        "access denied",
+    )
+
+    # po-toaster: the PO UI login (POUILogin) shows its messages ("Usuário não autenticado")
+    # in a toaster, inside the iframe of the login.
+    DIALOG_SELECTOR = "wa-dialog, wa-message-box, .tmodaldialog, .ui-dialog, [role=dialog], po-toaster"
+
+    def check_login_result(self, timeout=None):
+        """
+        [Internal]
+
+        Checks the dialogs shown after Enter on the login screen, until the environment screen
+        (``Database`` label; with ``POUILogin``, the date field of the PO UI parameters
+        screen) shows up or ``timeout`` expires:
+
+        - The password change dialog is filled by ``update_password`` (not with ``POUILogin``).
+        - A login error (``LOGIN_ERROR_TERMS``: invalid user or password, blocked user, access
+          denied), in a dialog or in the browser alert, fails the test right away with the
+          Protheus message and without restarting to try again: the same credentials would
+          fail again. Before, the test waited the whole ``TimeOut`` and failed later on the
+          environment screen, without the message.
+        - Any other dialog is logged when it shows up, and the dialogs still on screen are
+          logged if the environment screen is not found.
+
+        :param timeout: Seconds to wait for the environment screen. - **Default:** ``TimeOut``
+            of config.json
+        :type timeout: float
+        :return: True if the environment screen was found.
+        :rtype: bool
+        :raises ValueError: If a login error is shown.
+
+        Usage:
+
+        >>> # Calling the method
+        >>> self.check_login_result()
+        """
+
+        timeout = self.config.time_out if timeout is None else timeout
+        poui = self.config.poui_login
+        if poui:
+            environment_screen = lambda: self.element_exists(term=".po-datepicker", scrap_type=enum.ScrapType.CSS_SELECTOR,
+                                                             main_container="body", twebview=True)
+        else:
+            if self.webapp_shadowroot():
+                container, optional_term = "body", "wa-text-view"
+            else:
+                container, optional_term = ".twindow", ".tsay"
+            environment_screen = lambda: self.element_exists(term=self.language.database, scrap_type=enum.ScrapType.MIXED,
+                                                             main_container=container, optional_term=optional_term)
+
+        error_terms = [self.fold_text(term) for term in self.LOGIN_ERROR_TERMS]
+        change_password = self.fold_text(self.language.change_password)
+
+        logger().info(f"Checking the login (waiting up to {int(timeout)}s for the environment screen)")
+
+        seen = []
+        endtime = time.time() + timeout
+        while time.time() < endtime:
+            if environment_screen():
+                logger().info("Login done: environment screen found")
+                return True
+
+            alert_text = self.alert_text()
+            if alert_text and self.has_any_term(self.fold_text(alert_text), error_terms):
+                self.login_error(alert_text)
+
+            messages = self.screen_dialog_messages()
+            if messages != seen:
+                seen = messages
+                if messages:
+                    logger().info(f"Message on screen after the login: {' | '.join(self.shorten(m) for m in messages)}")
+
+            for message in messages:
+                folded = self.fold_text(message)
+                if change_password and change_password in folded:
+                    continue
+                if self.has_any_term(folded, error_terms):
+                    self.login_error(message)
+
+            if poui:
+                time.sleep(1)
+            else:
+                self.update_password()
+
+        logger().warning(f"Environment screen not found {int(timeout)}s after the login. Dialogs on screen: "
+                         f"{' | '.join(self.shorten(m) for m in seen) if seen else 'none'}")
+        return False
+
+    def login_error(self, text):
+        """
+        [Internal]
+
+        Fails the test because the user could not log in, with the Protheus message.
+
+        :raises ValueError: Always.
+        """
+        self.fail_without_retry(f"Couldn't log in with the user '{self.config.user}': {' '.join(str(text).split())}")
+
+    def screen_dialog_messages(self):
+        """
+        [Internal]
+
+        Returns the texts of the dialogs on screen (visible text and ``caption`` of the
+        components). They are read through JavaScript, which reaches the content of shadow
+        roots and same-origin iframes (the page source does not have it), without the
+        ``<style>``/``<script>`` texts; when JavaScript fails, from the page source.
+
+        :rtype: list of str
+        """
+        script = r"""
+        const selector = arguments[0];
+        const skip = new Set(["STYLE", "SCRIPT", "TEMPLATE", "NOSCRIPT"]);
+        const textOf = (node, parts) => {
+            if (node.nodeType === Node.TEXT_NODE) { parts.push(node.nodeValue); return; }
+            if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                if (skip.has(node.tagName)) return;
+                const caption = node.getAttribute("caption");
+                if (caption) parts.push(caption);
+                if (node.shadowRoot) textOf(node.shadowRoot, parts);
+            }
+            for (const child of node.childNodes) textOf(child, parts);
+        };
+        const clean = (value) => value.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+        const texts = [];
+        const visit = (root, visited) => {
+            if (!root || visited.has(root)) return;
+            visited.add(root);
+            for (const dialog of root.querySelectorAll(selector)) {
+                const parts = [];
+                textOf(dialog, parts);
+                const text = clean(parts.join(" "));
+                if (text && !texts.includes(text)) texts.push(text);
+            }
+            for (const element of root.querySelectorAll("*")) {
+                if (element.shadowRoot) visit(element.shadowRoot, visited);
+                if (element.localName === "iframe") {
+                    let doc = null;
+                    try { doc = element.contentDocument; } catch (e) {}
+                    visit(doc, visited);
+                }
+            }
+        };
+        visit(document, new Set());
+        return texts;
+        """
+        try:
+            self.driver.switch_to.default_content()
+            texts = self.driver.execute_script(script, self.DIALOG_SELECTOR)
+            if isinstance(texts, list):
+                return [text for text in texts if text]
+        except Exception as e:
+            logger().debug(f"screen_dialog_messages exception: {e}")
+
+        try:
+            soup = self.get_current_DOM()
+            if soup:
+                return [m for m in (self.dialog_message(dialog, limit=None) for dialog in soup.select(self.DIALOG_SELECTOR)) if m]
+        except Exception as e:
+            logger().debug(f"screen_dialog_messages page source exception: {e}")
+        return []
+
+    @staticmethod
+    def shorten(text, limit=200):
+        """
+        [Internal]
+
+        Cuts the text at ``limit`` characters, for the log.
+        """
+        return text if len(text) <= limit else text[:limit].rstrip() + "..."
+
+    @classmethod
+    def fold_text(cls, text):
+        """
+        [Internal]
+
+        Normalizes the text (``normalize_dialog_text``) and removes its accents, so the terms
+        match the messages of any language pack ("inválido" -> "invalido").
+        """
+        normalized = unicodedata.normalize("NFKD", cls.normalize_dialog_text(text))
+        return "".join(char for char in normalized if not unicodedata.combining(char))
 
     def user_screen(self, admin_user=False):
         """
