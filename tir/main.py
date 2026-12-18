@@ -481,7 +481,7 @@ class Webapp():
         """
         self.__webapp.MessageBoxClick(button_text)
 
-    def Program(self, program_name: str, module: str = ''):
+    def Program(self, program_name: str, module: str = '', search_result=False):
         """
         Method that sets the program in the initial menu search field.
 
@@ -492,14 +492,18 @@ class Webapp():
         :type program_name: str
         :param module: Module name that will be selected in the "Change module" dialog after choosing the routine. If not provided and the dialog appears, the first available module will be selected. Only applies to New Home (POUI). - **Default:** "" (empty string)
         :type module: str
+        :param search_result: Old home only. When the menu search shows the "Search results" dialog instead of opening the routine (the routine is in more than one place of the menu), ``True`` opens the first entry and a text opens the entry with that name. Off by default. - **Default:** False
+        :type search_result: bool or str
 
         Usage:
 
         >>> # Calling the method:
         >>> oHelper.Program("MATA020")
         >>> oHelper.Program("FINA410", module="Controle de Lojas")
+        >>> oHelper.Program("AGRA045", search_result=True)
+        >>> oHelper.Program("AGRA045", search_result="Locais de Estoque")
         """
-        self.__router.Program(program_name=program_name, module=module)
+        self.__router.Program(program_name=program_name, module=module, search_result=search_result)
 
     def RestoreParameters(self):
         """

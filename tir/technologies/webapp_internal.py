@@ -2589,7 +2589,7 @@ class WebappInternal(Base):
         language = self.driver.find_element(By.CSS_SELECTOR, "html").get_attribute("lang")
         return language
 
-    def Program(self, program_name, program_desc: str = ""):
+    def Program(self, program_name, program_desc: str = "", search_result=False):
         """
         Method that sets the program in the initial menu search field.
 
@@ -2598,11 +2598,19 @@ class WebappInternal(Base):
 
         :param program_name: The program name
         :type program_name: str
+        :param search_result: What to do when the menu search shows the "Search results" dialog
+            instead of opening the routine (the routine is in more than one place of the menu, or
+            the text matches other routines). Off by default: the dialog stays open, as before.
+            ``True`` opens the first entry of the results; a text opens the entry with that name
+            (e.g. "Locais de Estoque"). - **Default:** False
+        :type search_result: bool or str
 
         Usage:
 
         >>> # Calling the method:
         >>> oHelper.Program("MATA020")
+        >>> oHelper.Program("AGRA045", search_result=True)
+        >>> oHelper.Program("AGRA045", search_result="Locais de Estoque")
         """
         self.config.routine_type = 'Program'
         self.config.routine = program_name
@@ -2616,10 +2624,10 @@ class WebappInternal(Base):
 
         if not self.log.program:
             self.log.program = program_name
-        self.set_program(program_name)
+        self.set_program(program_name, search_result=search_result)
 
 
-    def set_program(self, program_name, program_desc: str = ""):
+    def set_program(self, program_name, program_desc: str = "", search_result=False):
         """
         [Internal]
 
@@ -2627,6 +2635,9 @@ class WebappInternal(Base):
 
         :param program_name: The program name
         :type program_name: str
+        :param search_result: Entry to open when the search shows the results dialog (see
+            ``Program``). - **Default:** False
+        :type search_result: bool or str
 
         Usage:
 
@@ -2722,6 +2733,13 @@ class WebappInternal(Base):
 
                     program_opened = self.is_strong_transition(transition_reason)
 
+                    # The search may open the "Search results" dialog instead of the routine:
+                    # a screen transition too, but the routine is not open.
+                    if program_opened and self.search_results_dialog() is not None:
+                        program_opened = self.open_search_result(program_name, search_result)
+                        if not program_opened:
+                            break
+
                     if program_opened:
                         logger().debug(f"Program '{program_name}' opened")
                         break
@@ -2740,6 +2758,118 @@ class WebappInternal(Base):
         except Exception as e:
             logger().exception(str(e))
 
+
+    # JavaScript of the "Search results" dialog of the menu search (old home, webapp with shadow
+    # root): a wa-dialog, other than the main screen, with the search field (cGet) and the tree
+    # of results (wa-menu-item). Groups end with the number of entries ("Produto (2)") and expand
+    # on click; the entries are the routines. Some releases list the entries of the selected
+    # group as links on the right panel (tscrollarea) instead of in the tree.
+    SEARCH_RESULTS_SCRIPT = r"""
+    const wanted = arguments[0];
+    const norm = (v) => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/^[\s\u2022\u00b7*-]+/, "").replace(/\s+/g, " ").trim().toLowerCase();
+    const dialogs = Array.from(document.querySelectorAll("wa-dialog")).slice(1)
+        .filter((d) => d.querySelector("[name=cGet]") && d.querySelector("wa-menu-item"));
+    const dialog = dialogs.pop();
+    if (!dialog) return null;
+    if (arguments[1]) return { action: "found" };
+    const isGroup = (item) => /\(\d+\)\s*$/.test(item.getAttribute("caption") || "") || item.hasAttribute("sub-menu");
+    const matches = (text) => wanted === true ? true : norm(text) === norm(wanted);
+    const items = Array.from(dialog.querySelectorAll("wa-menu-item"));
+    const entries = items.filter((item) => !isGroup(item));
+    const entry = entries.find((item) => matches(item.getAttribute("caption")));
+    if (entry) return { action: "entry", element: entry, text: entry.getAttribute("caption") };
+
+    const links = [];
+    const area = dialog.querySelector("[data-advpl=tscrollarea]");
+    const walk = (root) => {
+        for (const element of root.querySelectorAll("*")) {
+            const text = element.getAttribute("caption") || (element.children.length ? "" : element.textContent);
+            if (element.localName === "a" || /^\s*[\u2022\u00b7]/.test(text || "")) links.push({ element, text });
+            if (element.shadowRoot) walk(element.shadowRoot);
+        }
+    };
+    if (area && !area.hasAttribute("hidden")) walk(area);
+    const link = links.find((l) => matches(l.text));
+    if (link) return { action: "link", element: link.element, text: norm(link.text) };
+
+    const group = items.find((item) => isGroup(item) && !item.classList.contains("expanded")
+        && !item.dataset.tirVisited);
+    if (group) {
+        group.dataset.tirVisited = "1";
+        return { action: "group", element: group, text: group.getAttribute("caption") };
+    }
+    return { action: "none", entries: entries.map((item) => item.getAttribute("caption")),
+             links: links.map((l) => norm(l.text)) };
+    """
+
+    def search_results_dialog(self):
+        """
+        [Internal]
+
+        Returns ``{"action": "found"}`` when the "Search results" dialog of the menu search is
+        open (see ``SEARCH_RESULTS_SCRIPT``), otherwise None.
+        """
+        if not self.webapp_shadowroot():
+            return None
+        try:
+            self.driver.switch_to.default_content()
+            return self.driver.execute_script(self.SEARCH_RESULTS_SCRIPT, True, True)
+        except Exception as e:
+            logger().debug(f"search_results_dialog exception: {e}")
+            return None
+
+    def open_search_result(self, program_name, search_result):
+        """
+        [Internal]
+
+        Opens a routine from the "Search results" dialog of the menu search, which shows up when
+        the searched routine is in more than one place of the menu or the text matches other
+        routines. Only with ``search_result`` (argument of ``Program``): ``True`` opens the first
+        entry, a text opens the entry with that name (case and accents ignored). The groups of
+        the tree are expanded until the entry shows up, in the tree or as a link on the right
+        panel.
+
+        :param program_name: The searched program, for the messages.
+        :type program_name: str
+        :param search_result: ``True`` or the name of the entry. ``False``/empty: nothing is done.
+        :type search_result: bool or str
+        :return: True if an entry was clicked and the dialog closed.
+        :rtype: bool
+        """
+        if search_result is False or search_result is None or search_result == "":
+            logger().warning(f"The menu search for '{program_name}' showed the search results dialog "
+                             "(more than one entry): use Program(..., search_result=True) or "
+                             "search_result='<entry name>' to open one of them.")
+            return False
+
+        wanted = True if search_result is True else str(search_result)
+        logger().info(f"Search results dialog for '{program_name}': opening "
+                      f"{'the first entry' if wanted is True else repr(wanted)}")
+
+        found = None
+        endtime = time.time() + self.config.time_out
+        while time.time() < endtime:
+            self.driver.switch_to.default_content()
+            found = self.driver.execute_script(self.SEARCH_RESULTS_SCRIPT, wanted, False)
+            if found is None:
+                # The dialog closed after a click on an entry: the routine is opening.
+                return True
+            action = found.get("action")
+            if action == "none":
+                break
+            logger().info(f"Search results: {action} '{found.get('text')}'")
+            element = found.get("element")
+            self.send_action(self.click, lambda: element)
+            time.sleep(1 if action == "group" else 2)
+
+        if found is not None and found.get("action") == "none":
+            available = ", ".join(found.get("entries") or found.get("links") or []) or "none"
+            message = f"Couldn't find the entry {wanted!r} in the search results of '{program_name}'. Entries: {available}"
+        else:
+            message = f"Couldn't open an entry of the search results of '{program_name}'."
+        self.log_error(message)
+        return False
 
     def escape_to_main_menu(self):
         """[Internal]

@@ -87,13 +87,13 @@ class Router:
 
         return self._ensure_poui() if condition_fn() else self._ensure_webapp()
 
-    def Program(self, program_name: str = "", module: str = '') -> None:
+    def Program(self, program_name: str = "", module: str = '', search_result=False) -> None:
         """Execute program using appropriate driver (POUI or WebApp)."""
 
         drv = self._get_driver_instance(lambda: self.config.new_home)
         if not self.config.new_home:
             # webapp
-            drv.Program(program_name=program_name)
+            drv.Program(program_name=program_name, search_result=search_result)
         else:
             # poui
             drv.Program(program_name=program_name, module=module)
